@@ -201,7 +201,7 @@ class TestOutputVerdicts(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr)
             first = self._last(r1.stdout)
             self.assertTrue(first.startswith(f"[+] patched {target} "), first)
-            self.assertIn("(5 applied, 42 bytes)", first)
+            self.assertRegex(first, r"\(5 applied, \d+ bytes\)$")
 
             r2 = self._run("verify", "--binary", str(target))
             self.assertEqual(r2.returncode, 0)

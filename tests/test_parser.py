@@ -102,8 +102,10 @@ class TestTargetBinary(unittest.TestCase):
         after = bytes(u.data)
         diff = {i for i in range(len(before)) if before[i] != after[i]}
         self.assertEqual(diff, expected)
-        # 42 bytes total on every 1.5.x layout verified so far.
-        self.assertEqual(len(diff), 42)
+        # Sanity bound: the five patches rewrite 39-64 bytes depending on how
+        # many immediate bytes happen to differ (42 on 1.5.7-1.5.18, 49 on 1.5.19).
+        self.assertGreaterEqual(len(diff), 39)
+        self.assertLessEqual(len(diff), 64)
 
     def test_cli_locate_json(self):
         r = subprocess.run(
@@ -130,6 +132,26 @@ class TestParserUnits(unittest.TestCase):
 
     def test_go_magic_constants(self):
         self.assertIn(0xFFFFFFF1, unlock.GO_MAGICS)
+
+    def test_exit_stub_tolerates_nop_padding(self):
+        # 1.5.19 inserts a nop between `mov disp(%rsp),%rcx` and the `jmp`.
+        plain = bytes.fromhex("48 8b 8c 24 88 00 00 00 eb 7c")
+        padded = bytes.fromhex("48 8b 8c 24 88 00 00 00 90 eb 7c")
+        self.assertEqual(unlock.Unlocker._validate_exit_stub(plain, 0, "t"), len(plain))
+        self.assertEqual(unlock.Unlocker._validate_exit_stub(padded, 0, "t"), len(padded))
+
+    def test_settings_window_layouts_are_disjoint(self):
+        """Every known fallback-branch shape must match exactly one layout."""
+        samples = {
+            "1.5.1-1.5.5": bytes.fromhex("48 8b 8c 24 08 01 00 00 48 8b 89 b8 00 00 00"),
+            "1.5.7-1.5.13": bytes.fromhex("48 8b 8c 24 08 01 00 00 48 8b 49 58"),
+            "1.5.14-1.5.18": bytes.fromhex("48 8b 54 24 70 48 8b 52 58"),
+            "1.5.19+": bytes.fromhex("48 8b 54 24 78 48 8b 72 58"),
+        }
+        for expected, sample in samples.items():
+            hits = [lay.label for lay in unlock.SETTINGS_WINDOW_LAYOUTS
+                    if unlock.match_pattern(sample, lay.pattern)]
+            self.assertEqual(hits, [expected], sample.hex())
 
 
 if __name__ == "__main__":

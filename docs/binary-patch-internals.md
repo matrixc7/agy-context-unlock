@@ -236,7 +236,31 @@
   - **寻址形式自适应**：脚本按通配布局匹配 `mov disp(%rsp),%reg` + `mov 0x58(%reg),%reg`，把 ModRM 的 `reg` 字段清零改成 `%rax`，因此 `disp32`（8 字节指令）与 `disp8`（5 字节指令）两种形态都能直接复用。
   - **不覆盖共享返回块**：`1.5.7` 的空返回块位于分支之前，`1.5.14+` 位于分支之后（`0xaf29bf8`）；脚本会校验注入长度不侵入该块，否则安全中止。
 
+- **`1.5.19+` 形态（布局 C，保留上游兜底）**：`1.5.19` 把该分支的第二个 `mov` 目标寄存器改为 `%rsi`、栈槽改为 `0x78`，并在其上方新增了一段“`gemini_api_key` 提供方默认 `512K`”的上游兜底。此时若仍采用“直接返回”，会在用户未设置 `settings.json` 时吞掉上游新默认值，因此改为**条件返回**：
+
+  ```text
+  修改前（1.5.19，AutoCompactWindow +0x13c = 0xb17817c）:
+    b17817c: 48 8b 54 24 78   mov  0x78(%rsp),%rdx     # Store
+    b178181: 48 8b 72 58      mov  0x58(%rdx),%rsi     # s.featureProvider
+    b178185: 48 85 f6         test %rsi,%rsi
+    b178188: 74 1b            je   b1781a5              # → 上游 gemini_api_key 兜底
+
+  修改后（21 字节）:
+    b17817c: 48 8b 44 24 78   mov  0x78(%rsp),%rax
+    b178181: e8 7a fe ff ff   call b178000 <store.(*Store).ContextWindowChoice>
+    b178186: 48 85 db         test %rbx,%rbx            # settings.json 是否给出档位
+    b178189: 74 1a            je   b1781a5              # 无 → 跳回上游兜底
+    b17818b: 31 c9            xor  %ecx,%ecx
+    b17818d: 31 ff            xor  %edi,%edi
+    b17818f: c9               leave
+    b178190: c3               ret
+  ```
+
+  即：`settings.json` 有 `"contextWindow"` 时优先返回；没有时保持与上游完全一致（`gemini_api_key` 提供方拿到 `512K`，其余为空）。
+
 ### 补丁 4：`model-gate`（符号锚定 4 字节，实际修改 1 字节）
+
+> `1.5.19` 起退出桩在 `mov disp(%rsp),%rcx` 与 `jmp` 之间插入了一个 `nop`（`… 90 eb 7c`）。脚本的桩校验已放宽为“允许 nop 填充后再取 jmp”，因此 `model-gate` 与 `acp-override` 无需改字节即可继续生效。
 
 - **目标函数**：`backend.(*ServerBackend).buildCascadeConfigInternal`（`0xa08c3a0`）
 - **文件偏移 / 虚拟地址**：`0xa08d0cb`（`test` 指令位于 `0xa08d0c9`）

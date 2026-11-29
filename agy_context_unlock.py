@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agy-context-unlock: unlock >256K context window in antigravity-cli (agy).
 
-Verified mechanism (antigravity-cli 1.5.17 / 1.5.18, Linux x86-64)
+Verified mechanism (antigravity-cli 1.5.17 .. 1.5.19, Linux x86-64)
 ---------------------------------------------------------
 1. Context auto-compaction (checkpointing) in ``agy`` is triggered **locally by
    the CLI client** (``checkpoint.shouldCheckpoint`` /
@@ -21,12 +21,18 @@ Supported layouts
     The whole resolver is ``store.(*Store).ContextWindow`` and returns a single
     string.  The ``featureProvider`` load is ``mov 0xNNN(%rsp),%rcx`` followed by
     ``mov 0x58(%rcx),%rcx`` (``0xb8`` on ``1.5.1``..``1.5.5``).
-``1.5.14`` .. ``1.5.17+``
+``1.5.14`` .. ``1.5.18``
     The body was renamed to ``store.(*Store).AutoCompactWindow`` and now returns
     ``(window, source)`` -- four words -- while ``store.(*Store).ContextWindow``
     is a 0x40-byte wrapper that tail-calls it.  The fallback branch is
     ``mov 0x70(%rsp),%rdx`` + ``mov 0x58(%rdx),%rdx``, so the replacement also
     has to zero the second pair of return registers (``%rcx``/``%rdi``).
+``1.5.19``+
+    Same function, but the branch loads the feature provider into ``%rsi`` from
+    stack slot ``0x78`` and is followed by a new upstream default (``512K`` for
+    ``gemini_api_key`` providers).  The patch therefore returns early only when
+    ``settings.json`` actually carries a preset and otherwise jumps back to that
+    upstream branch, leaving the new default untouched.
 Both are located symbolically (see ``STORE_WINDOW_SYMBOLS`` and
 ``SETTINGS_WINDOW_LAYOUTS``), never by hardcoded addresses.
 
@@ -84,13 +90,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-PROJECT_VERSION = "2.3.0"
-TARGET_VERSION = "1.5.18"
-TARGET_SHA256_PREFIX = "7c96ad8c944c1a8d"
+PROJECT_VERSION = "2.4.0"
+TARGET_VERSION = "1.5.19"
+TARGET_SHA256_PREFIX = "1030610322de1107"
 # Builds whose layouts were verified locally.  Each entry is
 # ``sha256_prefix -> agy version``; ``--allow-unknown`` is only needed for
 # binaries that match none of them (the symbolic anchors still apply).
 KNOWN_BUILDS: Dict[str, str] = {
+    "1030610322de1107": "1.5.19",
     "7c96ad8c944c1a8d": "1.5.18",
     "f3f384bd2c15a74a": "1.5.17",
     "c3fd2c848abf88a2": "1.5.13",
@@ -472,12 +479,21 @@ class SettingsWindowLayout:
     label: str
     pattern: Tuple[Optional[int], ...]
     mov_len: int  # length of the ``mov disp(%rsp),%reg`` that loads the Store
+    # ``True``: when settings.json has no preset, jump to the upstream branch
+    # that the original ``test/je`` skipped to (1.5.19 added a real default
+    # there, so returning early would drop it).  ``False``: always return.
+    fallback: bool = False
 
 
 SETTINGS_WINDOW_LAYOUTS: Tuple[SettingsWindowLayout, ...] = (
-    # 1.5.14+  (store.(*Store).AutoCompactWindow)
+    # 1.5.19+  (store.(*Store).AutoCompactWindow)
+    #   mov 0x78(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
+    SettingsWindowLayout(
+        "1.5.19+", wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??"), 5, fallback=True
+    ),
+    # 1.5.14 .. 1.5.18  (store.(*Store).AutoCompactWindow)
     #   mov 0x70(%rsp),%rdx ; mov 0x58(%rdx),%rdx
-    SettingsWindowLayout("1.5.14+", wildcard_pattern("48 8b 54 24 ?? 48 8b 52 ??"), 5),
+    SettingsWindowLayout("1.5.14-1.5.18", wildcard_pattern("48 8b 54 24 ?? 48 8b 52 ??"), 5),
     # 1.5.7 .. 1.5.13  (store.(*Store).ContextWindow)
     #   mov 0x108(%rsp),%rcx ; mov 0x58(%rcx),%rcx
     SettingsWindowLayout("1.5.7-1.5.13", wildcard_pattern("48 8b 8c 24 ?? ?? ?? ?? 48 8b 49 ??"), 8),
@@ -496,6 +512,16 @@ SETTINGS_WINDOW_LAYOUTS: Tuple[SettingsWindowLayout, ...] = (
 # to the structural checks (patch signatures + byte accounting), which are what
 # actually matter for correctness.
 ANCHORS_BY_BUILD: Dict[str, Dict[str, int]] = {
+    "1030610322de1107": {  # agy 1.5.19
+        "model.SelectorModel.offersContextWindow": 0x0b435f60,
+        "store.(*Store).ContextWindowChoice": 0x0b178000,
+        "store.(*Store).AutoCompactWindow": 0x0b178040,
+        "store.(*Store).ContextWindow": 0x0b1782a0,
+        "store.AutoCompactOverrideSpec": 0x0b177220,
+        "backend.ContextWindow.MaxTokenLimit": 0x0a1edc20,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a202a60,
+        "utils.GetCheckpointConfig": 0x08d3d260,
+    },
     "7c96ad8c944c1a8d": {  # agy 1.5.18
         "model.SelectorModel.offersContextWindow": 0x0b394ce0,
         "store.(*Store).ContextWindowChoice": 0x0b0d79a0,
@@ -664,6 +690,8 @@ class Unlocker:
         else:
             raise BinaryError(f"{label}: unexpected mov instruction in exit stub ({blob[idx:idx + 4].hex()})")
         jmp_off = idx + mov_len
+        while jmp_off < len(blob) and blob[jmp_off] == 0x90:  # tolerate nop padding
+            jmp_off += 1
         if jmp_off + 2 > len(blob):
             raise BinaryError(f"{label}: truncated jmp in exit stub")
         if blob[jmp_off] == 0xEB:  # jmp rel8
@@ -672,7 +700,7 @@ class Unlocker:
             jmp_len = 5
         else:
             raise BinaryError(f"{label}: unexpected jmp opcode in exit stub ({blob[jmp_off]:#x})")
-        return mov_len + jmp_len
+        return (jmp_off - idx) + jmp_len
 
     def _find_unique_call(self, fn: GoFunc, blob: bytes, target_sym: str, label: str) -> int:
         """Return the unique byte offset within ``blob`` of a `call rel32` to ``target_sym``."""
@@ -814,7 +842,10 @@ class Unlocker:
             if fn.va + i + mov_len + 5 + rel != choice_va:
                 continue
             tail = blob[i + mov_len + 5:]
-            if tail[:6] == bytes.fromhex("31 c9 31 ff c9 c3"):
+            if (len(tail) >= 11 and tail[0:3] == b"\x48\x85\xdb" and tail[3] == 0x74
+                    and tail[5:11] == bytes.fromhex("31 c9 31 ff c9 c3")):
+                hits.append((i, mov_len + 5 + 11))
+            elif tail[:6] == bytes.fromhex("31 c9 31 ff c9 c3"):
                 hits.append((i, mov_len + 5 + 6))
             elif tail[:2] == bytes.fromhex("c9 c3"):
                 hits.append((i, mov_len + 5 + 2))
@@ -851,6 +882,29 @@ class Unlocker:
         if not (-1 << 31 <= rel < 1 << 31):
             raise BinaryError(f"settings-window: ContextWindowChoice out of rel32 range ({rel:#x})")
         new_bytes = bytes(mov) + b"\xe8" + struct.pack("<i", rel)
+
+        if layout.fallback:
+            # Keep the upstream default for API-key providers: if settings.json
+            # has no preset, jump to the branch the original `je` skipped to.
+            after = i + len(layout.pattern)
+            if blob[after:after + 2] != b"\x48\x85" or blob[after + 3] != 0x74:
+                raise BinaryError(
+                    f"settings-window: expected `test %r,%r; je` after the fallback branch "
+                    f"in {short_symbol(fn.name)}"
+                )
+            target_idx = after + 5 + struct.unpack_from("<b", blob, after + 4)[0]
+            rel8 = target_idx - (i + len(new_bytes) + 3 + 2)
+            if not (-128 <= rel8 <= 127):
+                raise BinaryError(f"settings-window: upstream fallback out of rel8 range ({rel8})")
+            new_bytes += bytes.fromhex("48 85 db 74") + struct.pack("<b", rel8)
+            new_bytes += bytes.fromhex("31 c9 31 ff c9 c3")
+            if i + len(new_bytes) > target_idx:
+                raise BinaryError(
+                    f"settings-window: replacement would overwrite the upstream fallback "
+                    f"in {short_symbol(fn.name)}"
+                )
+            return "clean", start + i, site_va, new_bytes
+
         if self._store_window_return_arity(fn, blob) >= 4:
             # 1.5.14+ returns (window, source): zero the second string pair.
             new_bytes += bytes.fromhex("31 c9 31 ff")
