@@ -60,7 +60,7 @@ What the five core binary patches do (~42 bytes total)
    non-zero resolved context window is unconditionally written into
    ``CheckpointConfig.MaxTokenLimit`` (offset ``+0xc``, protobuf field 5).
 5. ``acp-override`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 19-22 bytes):
-   In headless ACP mode (``agy acp``, e.g. T3 Code), ``store.Manager`` is never
+   In headless ACP mode (``agy acp``, e.g. Kettu), ``store.Manager`` is never
    created and ``ServerBackend.SetContextWindow`` is never called, so
    ``ServerBackend.ContextWindow()`` always returns ``""``.  When that return
    value is empty, this patch falls back to ``store.AutoCompactOverrideSpec()``

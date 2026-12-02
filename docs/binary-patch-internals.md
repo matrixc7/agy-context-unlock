@@ -283,7 +283,7 @@
 
 - **目标函数**：`backend.(*ServerBackend).buildCascadeConfigInternal`（`1.5.7` 为 `0xa08c3a0`，位于函数内 `+0xce8`）
 - **符号锚定与跨版本兼容（1.5.7–1.5.14+）**：`model-gate` 与 `acp-override` 分别通过函数内唯一的 `call proto.Equal` 与 `call backend.(*ServerBackend).ContextWindow` 指令进行符号定位，不硬编码栈槽偏移（例如 `1.5.14` 中 `CascadeConfig` 栈槽由 `0xb0(%rsp)` 变为 `0x88(%rsp)`，且退出跳转由 5 字节 `e9` 变为 2 字节 `eb`，槽位由 22 字节缩为 19 字节）。核心机器码恰好为 **19 字节**，在 22 字节槽位（`1.5.7`–`1.5.13`）自动末尾补 3 字节 `nop`，在 19 字节槽位（`1.5.14`）零填充精确落位。
-- **背景与原因**：在无头 ACP 模式（`agy acp`，如 T3 Code）下，`cli/acp/server` 从未创建交互式 `store.Manager`，也从未调用 `ServerBackend.SetContextWindow()`，因此每次构造请求配置时 `ServerBackend.ContextWindow()` 均返回空串 `""`，导致 `MaxTokenLimit()` 返回 `0` 并直接跳过写入 `CheckpointConfig.MaxTokenLimit`。
+- **背景与原因**：在无头 ACP 模式（`agy acp`，如 Kettu）下，`cli/acp/server` 从未创建交互式 `store.Manager`，也从未调用 `ServerBackend.SetContextWindow()`，因此每次构造请求配置时 `ServerBackend.ContextWindow()` 均返回空串 `""`，导致 `MaxTokenLimit()` 返回 `0` 并直接跳过写入 `CheckpointConfig.MaxTokenLimit`。
 - **作用**：在 `call ServerBackend.ContextWindow` 之后先检查返回字符串长度 `%rbx`：
   - 若非空（交互式 TUI 已由 `store.Manager` 设定），直接跳过兜底调用，完全不改变交互式行为；
   - 若为空（ACP 模式或未设定），调用二进制内置函数 `store.AutoCompactOverrideSpec()`（即 `strings.TrimSpace(os.Getenv("AGY_CLI_AUTO_COMPACT_OVERRIDE"))`，零参数、无锁、返回 `(%rax, %rbx)`），再交由 `backend.ContextWindow.MaxTokenLimit()` 解析（原生支持 `"900K"`、`"512K"`、`"900000"` 等格式）；

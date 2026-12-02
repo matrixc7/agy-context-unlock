@@ -119,9 +119,9 @@ $$\text{最终生效预算} = \min\big(\text{用户设定值},\ \text{MaxTokens}
 
 ---
 
-### 1.5 无头 ACP 模式（如 T3 Code）下为何 `settings.json` 与旧补丁不生效？`acp-override` 如何工作？
+### 1.5 无头 ACP 模式（如 Kettu）下为何 `settings.json` 与旧补丁不生效？`acp-override` 如何工作？
 
-当外部宿主工具（例如 T3 Code）以无头协议模式拉起 `agy acp` 子进程时，`cli/acp/server` **不会创建交互式的 `store.Manager`**，也不会调用 `ServerBackend.SetContextWindow()`。因此，在 `backend.(*ServerBackend).buildCascadeConfigInternal` 中：
+当外部宿主工具（例如 Kettu）以无头协议模式拉起 `agy acp` 子进程时，`cli/acp/server` **不会创建交互式的 `store.Manager`**，也不会调用 `ServerBackend.SetContextWindow()`。因此，在 `backend.(*ServerBackend).buildCascadeConfigInternal` 中：
 - `ServerBackend.ContextWindow()` 始终返回空字符串 `""`；
 - 交互式 `store.(*Store).ContextWindow` 根本不会被调用，所以无论是 `~/.gemini/antigravity-cli/settings.json` 中的 `"contextWindow"`，还是单靠前 4 处补丁，都不会在 `agy acp` 中生效。
 
@@ -130,7 +130,11 @@ $$\text{最终生效预算} = \min\big(\text{用户设定值},\ \text{MaxTokens}
 2. **无头 ACP 兜底读取**：若返回为空，则调用二进制内置的 `store.AutoCompactOverrideSpec()` 读取环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（自动去除首尾空白），再交给 `backend.ContextWindow.MaxTokenLimit()` 解析（原生支持 `"900K"`、`"512K"`、`"256K"` 或整数如 `"900000"`；注意 `K` 须大写）。
 3. **未设置即保持原厂默认**：若未配置该环境变量或格式无效，解析结果为 `0` 并跳回原退出路径，不强行覆盖默认压缩阈值；已配置时，下游仍会经过第 1.4 节所述的 `ClampCheckpointConfigForModelInfo` 安全钳位。
 
-在 T3 Code 中使用时，只需在 **设置 → 智能体提供方 → Antigravity → 环境 → 变量** 中添加 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或 `900000`），并**新开一个 Antigravity 对话**（或重启宿主服务以重建 `agy acp` 进程）即可生效。
+在 Kettu 中使用时，按以下步骤配置即可生效：
+- 在 Shell 或用户会话环境（如 `~/.profile`、`~/.zshrc`、`~/.bashrc` 或 `~/.config/environment.d/*.conf`）中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或 `900000`）。
+- 在 Kettu 中点击 **设置 → Harness → 重新加载环境**（或重启 Kettu），使更新后的环境变量进入 Harness 运行环境。
+- 在 **设置 → Harness → Google Antigravity** 中确认 **程序** 使用已修补的 `/usr/bin/agy`，并留意 **自动更新** 不会切换到 ACP Registry 的未修补副本。
+- **新开一个 Google Antigravity 会话**，让 Kettu 使用新环境重建 `agy acp` 进程。
 
 ---
 
