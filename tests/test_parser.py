@@ -125,6 +125,62 @@ class TestTargetBinary(unittest.TestCase):
         self.assertIn("clean", r.stdout)
 
 
+def _clean_known_builds() -> list:
+    """Clean binaries on this machine whose SHA is in KNOWN_BUILDS."""
+    found = []
+    for candidate in [Path("/usr/bin/agy")] + sorted(Path("/usr/bin").glob("agy.agy-unlock-backup*")):
+        if not candidate.is_file():
+            continue
+        try:
+            sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if unlock.identify_build(sha):
+            found.append(candidate)
+    return found
+
+
+@unittest.skipUnless(_clean_known_builds(), "no clean known agy build present")
+class TestFallbackTargetPreserved(unittest.TestCase):
+    """The settings-window fallback must land exactly where upstream jumped.
+
+    Guards against offset arithmetic regressions (blob offset vs virtual
+    address) that would send the branch to a random address.
+    """
+
+    def test_emitted_jump_reaches_upstream_fallback(self):
+        patch = next(p for p in unlock.PATCHES if p.key == "settings-window")
+        checked = 0
+        for path in _clean_known_builds():
+            u = unlock.Unlocker(path)
+            state, off, _va, new = u.inspect_patch(patch)
+            self.assertEqual(state, "clean", f"{path}: {state}")
+            fn = u._patch_fn(patch)
+            start, _end = u.func_bytes(fn)
+            blob = bytes(u.data[start:start + (fn.end - fn.va)])
+            site = off - start
+            layout = next(
+                (lay for lay in unlock.SETTINGS_WINDOW_LAYOUTS
+                 if unlock.match_pattern(blob[site:site + len(lay.pattern)], lay.pattern) == [0]),
+                None,
+            )
+            self.assertIsNotNone(layout, f"{path}: no layout matched at +{site:#x}")
+            if not layout.fallback:
+                continue
+            original = u._parse_test_then_jcc(blob, site + len(layout.pattern))
+            self.assertIsNotNone(original, f"{path}: upstream test/je not parseable")
+            _orig_end, orig_target = original
+            je_start = layout.mov_len + 5 + 3  # mov + call + test
+            emitted = u._parse_jcc(new, je_start)
+            self.assertIsNotNone(emitted, f"{path}: emitted je not parseable")
+            _je_len, target_in_new = emitted
+            self.assertEqual(site + target_in_new, orig_target,
+                             f"{path}: emitted je must reach the upstream fallback")
+            self.assertLess(site + len(new), orig_target, f"{path}: replacement overlaps fallback")
+            checked += 1
+        self.assertGreater(checked, 0, "no fallback-layout build exercised")
+
+
 class TestParserUnits(unittest.TestCase):
     def test_varint_rejects_truncated(self):
         with self.assertRaises(Exception):
@@ -139,6 +195,25 @@ class TestParserUnits(unittest.TestCase):
         padded = bytes.fromhex("48 8b 8c 24 88 00 00 00 90 eb 7c")
         self.assertEqual(unlock.Unlocker._validate_exit_stub(plain, 0, "t"), len(plain))
         self.assertEqual(unlock.Unlocker._validate_exit_stub(padded, 0, "t"), len(padded))
+
+    def test_parse_jcc_accepts_rel8_and_rel32(self):
+        short = bytes.fromhex("48 85 f6 74 1b")           # test %rsi,%rsi; je +0x1b
+        near = bytes.fromhex("48 85 f6 0f 84 b7 00 00 00")  # test %rsi,%rsi; je +0xb7
+        self.assertEqual(unlock.Unlocker._parse_test_then_jcc(short, 0), (5, 0 + 5 + 0x1B))
+        self.assertEqual(unlock.Unlocker._parse_test_then_jcc(near, 0), (9, 0 + 9 + 0xB7))
+        self.assertIsNone(unlock.Unlocker._parse_test_then_jcc(b"\x48\x85\xf6\x90", 0))
+
+    def test_encode_jcc_near_picks_shortest_encoding(self):
+        cases = {
+            129: bytes.fromhex("74 7f"),                    # disp8 = 127 (largest)
+            -126: bytes.fromhex("74 80"),                   # disp8 = -128 (smallest)
+            130: bytes.fromhex("0f 84 7c 00 00 00"),        # needs rel32
+            -127: bytes.fromhex("0f 84 7b ff ff ff"),
+            188: bytes.fromhex("0f 84 b6 00 00 00"),        # the 1.5.28 distance
+        }
+        for rel, want in cases.items():
+            with self.subTest(rel=rel):
+                self.assertEqual(unlock.Unlocker._encode_jcc_near(rel), want)
 
     def test_settings_window_layouts_are_disjoint(self):
         """Every known fallback-branch shape must match exactly one layout."""

@@ -93,8 +93,9 @@ sudo python3 /usr/local/share/agy-context-unlock/agy_context_unlock.py pacman-ho
 - **适用范围**：Linux x86-64 命令行版 `/usr/bin/agy`（不适用于桌面端 IDE），仅需 Python 3 标准库。
 - **版本支持与 Tag**：
   - `main`：持续维护分支，支持 `antigravity-cli >= 1.5.3`。
-  - `v1.5.19`：最新已验证里程碑，覆盖 `1.5.3`–`1.5.19`。
-  - `v1.5.18`：上一已验证里程碑，覆盖 `1.5.3`–`1.5.18`。
+  - `v1.5.28`：最新已验证里程碑，覆盖 `1.5.3`–`1.5.28`（新增 `1.5.28` 的 rel32 上游兜底跳转适配）。
+  - `v1.5.19`：上一已验证里程碑，覆盖 `1.5.3`–`1.5.19`。
+  - `v1.5.18`：更早的里程碑，覆盖 `1.5.3`–`1.5.18`。
   - `v1.5.5`：历史补丁线，覆盖 `1.5.1`–`1.5.5`（不含 `acp-override`）。
 - **兼容性自检**：运行 `python3 agy_context_unlock.py locate --binary /usr/bin/agy` 即可确认当前版本是否可修补，未收录构建在 `patch` 时追加 `--allow-unknown`。完整版本段矩阵见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#41-支持范围与版本归档策略)。
 - **模型安全钳位**：设为 `900K` 后，引擎仍按 `min(设定值, MaxTokens - MaxOutputTokens)` 保护输出预留，各模型家族（`Argon` / `Flash`、`Claude 5.5`、`Carbon` / `Neon` 及企业网关模型）的生效上界见 [《原理与使用指南》](docs/overview-and-guide.md)。

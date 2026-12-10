@@ -17,7 +17,7 @@
 | `patch` | 是（加 `--dry-run` 时不写盘） | 应用 5 处必选补丁（及可选 `default-clamp`），默认输出到 `<BINARY>.patched`，加 `--in-place` 时原地备份（或增量保留干净备份）并覆盖 |
 | `verify` | 否（纯只读） | 校验目标二进制中 5 处必选补丁是否均已生效 |
 | `restore` | 是 | 从备份文件（默认 `<BINARY>.agy-unlock-backup`）原子还原原版二进制 |
-| `self-test` | 否（纯只读） | 严格离线自检：对已收录的构建（`1.5.3`/`1.5.7`/`1.5.9`/`1.5.11`/`1.5.12`/`1.5.13`/`1.5.17`/`1.5.18`）核对锚点符号虚拟地址，并核对内存中施加 5 处必选补丁后的精确字节变更数；未收录的构建自动降级为“仅结构校验” |
+| `self-test` | 否（纯只读） | 严格离线自检：对已收录的构建（`1.5.3`/`1.5.7`/`1.5.9`/`1.5.11`/`1.5.12`/`1.5.13`/`1.5.17`/`1.5.18`/`1.5.19`/`1.5.20`/`1.5.21`/`1.5.22`/`1.5.26`/`1.5.27`/`1.5.28`）核对锚点符号虚拟地址，并核对内存中施加 5 处必选补丁后的精确字节变更数；未收录的构建自动降级为“仅结构校验” |
 | `pacman-hook` | 仅带 `--write` 时写盘 | 生成或写入 Arch Linux / EndeavourOS / CachyOS 的 Pacman `PostTransaction` Hook 文件 |
 | `install` | 是 | 可选方式（免 root）：安装独立副本与 `agy-unlock` 包装启动器至指定前缀目录（默认 `~/.local`） |
 
@@ -37,7 +37,7 @@
   - `--dry-run`：仅在内存中匹配并预演补丁，不向磁盘写入任何文件。
   - `--patches <list>`：以逗号分隔仅应用指定子集，可选值为 `ui-selector`、`store-gate`、`settings-window`、`model-gate`、`acp-override`、`default-clamp`。
   - `--with-default-clamp`：额外启用可选第 6 项补丁 `default-clamp`，将未设置窗口档位时的本地兜底 `256000` 钳位提升至 `1048576`（默认不启用，使 `/model` 中的“默认”档位与未设环境变量的 ACP 会话保持原厂行为）。
-  - `--allow-unknown`：当目标二进制 SHA256 不属于脚本内置的已收录构建（见 `KNOWN_BUILDS`，当前覆盖 `1.5.3`–`1.5.18`）时放行结构化匹配；若任一必选补丁签名不匹配仍会安全中止。
+  - `--allow-unknown`：当目标二进制 SHA256 不属于脚本内置的已收录构建（见 `KNOWN_BUILDS`，当前覆盖 `1.5.3`–`1.5.28`）时放行结构化匹配；若任一必选补丁签名不匹配仍会安全中止。
 - **`restore` 专属选项**
   - `--backup <path>`：手动指定要还原的备份路径（默认为 `<BINARY>.agy-unlock-backup`；如需回退到轮换出的旧备份 `.agy-unlock-backup.<SHA前8位>` 可由此指定）。
 - **`pacman-hook` 专属选项**
@@ -54,7 +54,7 @@
 
 ### 1.3 补丁生效后的窗口配置方式（交互式与 ACP 无头模式）
 
-应用 5 处核心补丁（约 42 字节；`1.5.17` 为 42、`1.5.18` 为 43）后，交互式日常使用**无需包装启动器，也无需每次在终端传入环境变量**；同时 `agy acp` 无头模式（如 Kettu）可通过运行环境中的环境变量直接配置。各方式按如下规则协同工作：
+应用 5 处核心补丁（`1.5.17` 为 42、`1.5.19` 为 49、`1.5.28` 为 51 字节）后，交互式日常使用**无需包装启动器，也无需每次在终端传入环境变量**；同时 `agy acp` 无头模式（如 Kettu）可通过运行环境中的环境变量直接配置。各方式按如下规则协同工作：
 
 1. **交互式 CLI：通过 `/model` 菜单切换（自动持久化）**
    - 启动 `agy` 后输入 `/model` 打开模型选择器。
@@ -86,7 +86,7 @@ cd ~/agy-context-unlock
 python3 agy_context_unlock.py locate --binary /usr/bin/agy
 
 # 2. 原地修补 /usr/bin/agy（自动创建原版备份 /usr/bin/agy.agy-unlock-backup）
-#    已收录构建（1.5.3–1.5.18，见 KNOWN_BUILDS）无需 --allow-unknown；其他版本请加上
+#    已收录构建（1.5.3–1.5.28，见 KNOWN_BUILDS）无需 --allow-unknown；其他版本请加上
 sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch \
   --binary /usr/bin/agy --in-place --yes --allow-system --allow-unknown
 
@@ -94,7 +94,7 @@ sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch \
 python3 ~/agy-context-unlock/agy_context_unlock.py verify --binary /usr/bin/agy
 ```
 
-> 若系统仍停留在 `agy` `1.5.5`（或更早版本），请先执行 `git checkout v1.5.5`；`main` 分支使用通配布局自适应 `1.5.7`–`1.5.18`。
+> 若系统仍停留在 `agy` `1.5.5`（或更早版本），请先执行 `git checkout v1.5.5`；`main` 分支使用通配布局自适应 `1.5.7`–`1.5.28`。
 
 升级、增量修补与旧备份轮换机制：
 - 由于 `/usr/bin/agy` 属主为 `root:root`，普通用户权限下运行的 `agy` 内置后台更新器不会覆盖该系统二进制。
@@ -285,8 +285,8 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
 |---|---|
 | 目标平台 | Linux x86-64（ELF64 小端序 Go 1.18+ PIE 二进制） |
 | 运行依赖 | Python 3 标准库（零第三方包依赖；`tools/gdb_verify.py` 另需 `gdb`，`tools/mitm_capture.py` 另需 `mitmproxy`） |
-| 当前 `main` 适配线 | `antigravity-cli` `1.5.3`–`1.5.19`（同一份脚本覆盖三段指令布局；已实机验证 `1.5.3` / `1.5.7` / `1.5.9` / `1.5.11` / `1.5.12` / `1.5.13` / `1.5.17` / `1.5.18` / `1.5.19`，`sha256` 前 16 位已收录于 `KNOWN_BUILDS`） |
-| 历史版本归档 | 标签 **`v1.5.5`** 保留 `1.5.7` 之前的补丁线（`1.5.1`–`1.5.5`，不含 `acp-override`）；标签 **`v1.5.18`** 为上一补丁线（验证至 `1.5.18`）；标签 **`v1.5.19`** 为当前 `main` 补丁线（新增 `gemini_api_key` 兜底保留与 `nop` 退出桩适配） |
+| 当前 `main` 适配线 | `antigravity-cli` `1.5.3`–`1.5.28`（同一份脚本覆盖四段指令布局；已实机验证 `1.5.3` / `1.5.7` / `1.5.9` / `1.5.11` / `1.5.12` / `1.5.13` / `1.5.17` / `1.5.18` / `1.5.19` / `1.5.20` / `1.5.21` / `1.5.22` / `1.5.26` / `1.5.27` / `1.5.28`，`sha256` 前 16 位已收录于 `KNOWN_BUILDS`） |
+| 历史版本归档 | 标签 **`v1.5.5`** 保留 `1.5.7` 之前的补丁线（`1.5.1`–`1.5.5`，不含 `acp-override`）；**`v1.5.18`**、**`v1.5.19`** 为上一批里程碑；标签 **`v1.5.28`** 为当前 `main` 补丁线（新增 rel32 上游兜底跳转支持） |
 
 #### 版本段 × 实测状态矩阵
 
@@ -295,12 +295,14 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
 | `1.5.1`–`1.5.5` | `store.(*Store).ContextWindow`（2 字返回） | **A1** `mov 0x108(%rsp),%rcx` + `mov 0xb8(%rcx),%rcx` | `1.5.3` | 可修补（`main` 实测 `1.5.3` 通过）；`1.5.1`/`1.5.2` 无可用样本，可使用 `v1.5.5` 标签 |
 | `1.5.6`–`1.5.13` | `store.(*Store).ContextWindow`（2 字返回） | **A2** `mov 0x108(%rsp),%rcx` + `mov 0x58(%rcx),%rcx` | `1.5.7` / `1.5.9` / `1.5.11` / `1.5.12` / `1.5.13` | 全部实测通过 |
 | `1.5.14`–`1.5.18` | `store.(*Store).AutoCompactWindow`（4 字返回） | **B** `mov 0x70(%rsp),%rdx` + `mov 0x58(%rdx),%rdx` | `1.5.17` / `1.5.18` | 全部实测通过 |
-| `1.5.19`+ | `store.(*Store).AutoCompactWindow`（4 字返回） | **C** `mov 0x78(%rsp),%rdx` + `mov 0x58(%rdx),%rsi`（`settings.json` 为空时跳回上游 `gemini_api_key` 默认 `512K` 兜底） | `1.5.19` | 实测通过 |
+| `1.5.19`–`1.5.27` | `store.(*Store).AutoCompactWindow`（4 字返回） | **C** `mov 0x78(%rsp),%rdx` + `mov 0x58(%rdx),%rsi`（`settings.json` 为空时跳回上游 `gemini_api_key` 默认 `512K` 兜底；上游 `je` 为 rel8） | `1.5.19` / `1.5.20` / `1.5.21` / `1.5.22` / `1.5.26` / `1.5.27` | 全部实测通过 |
+| `1.5.28`+ | 同上 | **C′** 布局 C，但上游 `je` 因函数增大改为 rel32（`0f 84`）；补丁按需生成 rel8/rel32 的自身跳转 | `1.5.28` | 实测通过 |
 
 - **自适应匹配机制**：
   - `≤ 1.5.13` 的解析函数为 `store.(*Store).ContextWindow`（返回 `string`）；`≥ 1.5.14` 改名为 `store.(*Store).AutoCompactWindow`（返回 `(window, source)` 共 4 个字），而 `ContextWindow` 退化为 `0x40` 字节的尾调用包装。脚本按“哪个候选符号的函数体内含白名单门禁”自动选择，不硬编码符号名。
   - 三段 `settings-window` 通配布局在同一份 `main` 中共存，并按返回值个数（2 或 4）决定是否补零 `%rcx` / `%rdi`，无需按版本切换分支。
   - `1.5.19` 的退出桩在 `mov → jmp` 之间多了一个 `nop`，脚本已容忍该填充，`model-gate` 与 `acp-override` 仍按符号锚定生效。
+  - `1.5.28` 起上游兜底 `je` 由 rel8（`74`）变为 rel32（`0f 84`），且补丁自身注入的条件跳转也可能超出 rel8 范围，脚本自动选择最短可达编码。
 - **未实测同段与未来版本**：
   - 未实测的同段版本（如 `1.5.6` / `1.5.8` / `1.5.10` / `1.5.14`–`1.5.16`）指令形态一致，可先运行只读 `locate --binary /usr/bin/agy` 确认 5 处必选补丁均显示 `patchable` 或 `already patched` 后再修补。
   - 若旧版本出现 `acp-override NOT FOUND`（`buildCascadeConfigInternal` 内没有 `call ServerBackend.ContextWindow`），可用 `--patches ui-selector,store-gate,settings-window,model-gate` 仅应用 4 处核心补丁，交互式 `settings.json` 闭环不受影响。
@@ -353,7 +355,7 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
   - 处理：先运行 `python3 ~/agy-context-unlock/agy_context_unlock.py locate --binary /usr/bin/agy` 确认 5 处必选补丁均显示 `patchable`（或 `already patched`），再在 `patch` 命令中追加 `--allow-unknown`。
 - **报错 `settings-window: expected bytes not found in store.(*Store).ContextWindow`**
   - 原因：本机安装的是旧版 `agy`（`1.5.5` 或更早，字段偏移为 `+0xb8`），或未来新版再次调整了 `Store.featureProvider` 偏移。
-  - 处理：脚本已安全中止且未改写二进制。若本机为 `1.5.5` 或更早版本，执行 `git checkout v1.5.5` 后重试；若为更新版本，则需等待针对新偏移的签名更新。
+  - 处理：脚本已安全中止且未改写二进制。若本机为 `1.5.5` 或更早版本，执行 `git checkout v1.5.5` 后重试；若为更新版本，则把 `locate` 输出反馈到仓库 Issue，等待针对新偏移的签名更新。
 - **运行 `self-test` 显示 7 个符号地址 `[FAIL]`，但 `verify` 显示 `verified`**
   - 原因：`self-test` 内置了 `1.5.7` 的绝对虚拟地址断言，新版 `agy` 重新编译后函数地址自然整体漂移，属于正常现象。
   - 处理：以 `locate` 与 `verify` 的动态结构校验结果为准。

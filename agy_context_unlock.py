@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agy-context-unlock: unlock >256K context window in antigravity-cli (agy).
 
-Verified mechanism (antigravity-cli 1.5.17 .. 1.5.19, Linux x86-64)
+Verified mechanism (antigravity-cli 1.5.17 .. 1.5.28, Linux x86-64)
 ---------------------------------------------------------
 1. Context auto-compaction (checkpointing) in ``agy`` is triggered **locally by
    the CLI client** (``checkpoint.shouldCheckpoint`` /
@@ -27,12 +27,15 @@ Supported layouts
     is a 0x40-byte wrapper that tail-calls it.  The fallback branch is
     ``mov 0x70(%rsp),%rdx`` + ``mov 0x58(%rdx),%rdx``, so the replacement also
     has to zero the second pair of return registers (``%rcx``/``%rdi``).
-``1.5.19``+
+``1.5.19`` .. ``1.5.28+``
     Same function, but the branch loads the feature provider into ``%rsi`` from
     stack slot ``0x78`` and is followed by a new upstream default (``512K`` for
     ``gemini_api_key`` providers).  The patch therefore returns early only when
     ``settings.json`` actually carries a preset and otherwise jumps back to that
-    upstream branch, leaving the new default untouched.
+    upstream branch, leaving the new default untouched.  From 1.5.28 the function
+    is large enough that this upstream ``je`` is encoded as a rel32 (``0f 84``)
+    instead of a rel8 (``74``); the patcher accepts both and emits whichever
+    encoding reaches the target.
 Both are located symbolically (see ``STORE_WINDOW_SYMBOLS`` and
 ``SETTINGS_WINDOW_LAYOUTS``), never by hardcoded addresses.
 
@@ -90,13 +93,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-PROJECT_VERSION = "2.4.0"
-TARGET_VERSION = "1.5.19"
-TARGET_SHA256_PREFIX = "1030610322de1107"
+PROJECT_VERSION = "2.5.0"
+TARGET_VERSION = "1.5.28"
+TARGET_SHA256_PREFIX = "ac7c7ffdd49aad6a"
 # Builds whose layouts were verified locally.  Each entry is
 # ``sha256_prefix -> agy version``; ``--allow-unknown`` is only needed for
 # binaries that match none of them (the symbolic anchors still apply).
 KNOWN_BUILDS: Dict[str, str] = {
+    "ac7c7ffdd49aad6a": "1.5.28",
+    "fc82b2d1a2bd7e70": "1.5.27",
+    "e3750a6a1ff2fe92": "1.5.26",
+    "315ce537334df881": "1.5.22",
+    "e8f95b916fc56ee3": "1.5.21",
+    "f4fd2a6b777d25a1": "1.5.20",
     "1030610322de1107": "1.5.19",
     "7c96ad8c944c1a8d": "1.5.18",
     "f3f384bd2c15a74a": "1.5.17",
@@ -512,6 +521,66 @@ SETTINGS_WINDOW_LAYOUTS: Tuple[SettingsWindowLayout, ...] = (
 # to the structural checks (patch signatures + byte accounting), which are what
 # actually matter for correctness.
 ANCHORS_BY_BUILD: Dict[str, Dict[str, int]] = {
+    "f4fd2a6b777d25a1": {  # agy 1.5.20
+        "model.SelectorModel.offersContextWindow": 0x0b46bc80,
+        "store.(*Store).ContextWindowChoice": 0x0b1a88a0,
+        "store.(*Store).AutoCompactWindow": 0x0b1a88e0,
+        "store.(*Store).ContextWindow": 0x0b1a8b40,
+        "store.AutoCompactOverrideSpec": 0x0b1a7ac0,
+        "backend.ContextWindow.MaxTokenLimit": 0x0a21d340,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a2322c0,
+        "utils.GetCheckpointConfig": 0x08d695e0,
+    },
+    "e8f95b916fc56ee3": {  # agy 1.5.21
+        "model.SelectorModel.offersContextWindow": 0x0b5fd780,
+        "store.(*Store).ContextWindowChoice": 0x0b337920,
+        "store.(*Store).AutoCompactWindow": 0x0b337960,
+        "store.(*Store).ContextWindow": 0x0b337bc0,
+        "store.AutoCompactOverrideSpec": 0x0b336b40,
+        "backend.ContextWindow.MaxTokenLimit": 0x0a381a20,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a396760,
+        "utils.GetCheckpointConfig": 0x08e98ee0,
+    },
+    "315ce537334df881": {  # agy 1.5.22
+        "model.SelectorModel.offersContextWindow": 0x0b775520,
+        "store.(*Store).ContextWindowChoice": 0x0b4b1540,
+        "store.(*Store).AutoCompactWindow": 0x0b4b1580,
+        "store.(*Store).ContextWindow": 0x0b4b17e0,
+        "store.AutoCompactOverrideSpec": 0x0b4b0760,
+        "backend.ContextWindow.MaxTokenLimit": 0x0a4be480,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a4d31c0,
+        "utils.GetCheckpointConfig": 0x08f816e0,
+    },
+    "e3750a6a1ff2fe92": {  # agy 1.5.26
+        "model.SelectorModel.offersContextWindow": 0x0d371900,
+        "store.(*Store).ContextWindowChoice": 0x0d0711e0,
+        "store.(*Store).AutoCompactWindow": 0x0d071220,
+        "store.(*Store).ContextWindow": 0x0d071480,
+        "store.AutoCompactOverrideSpec": 0x0d070400,
+        "backend.ContextWindow.MaxTokenLimit": 0x0c2c6a60,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c2dc400,
+        "utils.GetCheckpointConfig": 0x0a244dc0,
+    },
+    "fc82b2d1a2bd7e70": {  # agy 1.5.27
+        "model.SelectorModel.offersContextWindow": 0x0d605b80,
+        "store.(*Store).ContextWindowChoice": 0x0d2fea20,
+        "store.(*Store).AutoCompactWindow": 0x0d2fea60,
+        "store.(*Store).ContextWindow": 0x0d2fecc0,
+        "store.AutoCompactOverrideSpec": 0x0d2fdc40,
+        "backend.ContextWindow.MaxTokenLimit": 0x0c505e20,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c51b860,
+        "utils.GetCheckpointConfig": 0x0a3df0a0,
+    },
+    "ac7c7ffdd49aad6a": {  # agy 1.5.28
+        "model.SelectorModel.offersContextWindow": 0x0d98a580,
+        "store.(*Store).ContextWindowChoice": 0x0d63b260,
+        "store.(*Store).AutoCompactWindow": 0x0d63b2a0,
+        "store.(*Store).ContextWindow": 0x0d63b500,
+        "store.AutoCompactOverrideSpec": 0x0d63a6e0,
+        "backend.ContextWindow.MaxTokenLimit": 0x0c7b3280,
+        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c7ca940,
+        "utils.GetCheckpointConfig": 0x0a5e8a80,
+    },
     "1030610322de1107": {  # agy 1.5.19
         "model.SelectorModel.offersContextWindow": 0x0b435f60,
         "store.(*Store).ContextWindowChoice": 0x0b178000,
@@ -819,6 +888,49 @@ class Unlocker:
         # Fallback: the 1.5.14 refactor renamed the body to AutoCompactWindow.
         return 4 if fn.name.endswith("AutoCompactWindow") else 2
 
+    @staticmethod
+    def _parse_jcc(blob: bytes, idx: int) -> Optional[Tuple[int, int]]:
+        """Parse `je rel8` (74 cb) or `je rel32` (0f 84 cd) at blob[idx:].
+
+        Returns ``(instruction_length, absolute_target_offset)``.
+        """
+        if idx + 2 <= len(blob) and blob[idx] == 0x74:
+            return 2, idx + 2 + struct.unpack_from("<b", blob, idx + 1)[0]
+        if idx + 6 <= len(blob) and blob[idx:idx + 2] == b"\x0f\x84":
+            return 6, idx + 6 + struct.unpack_from("<i", blob, idx + 2)[0]
+        return None
+
+    @staticmethod
+    def _encode_jcc_near(rel_to_start: int) -> bytes:
+        """Encode ``je`` reaching ``rel_to_start`` bytes past the jump opcode.
+
+        Picks the shortest encoding: rel8 (``74``) when the displacement fits,
+        otherwise rel32 (``0f 84``).
+        """
+        rel8 = rel_to_start - 2
+        if -128 <= rel8 <= 127:
+            return b"\x74" + struct.pack("<b", rel8)
+        rel32 = rel_to_start - 6
+        if -(1 << 31) <= rel32 < (1 << 31):
+            return b"\x0f\x84" + struct.pack("<i", rel32)
+        raise BinaryError(f"settings-window: jump target out of rel32 range ({rel_to_start})")
+
+    @staticmethod
+    def _parse_test_then_jcc(blob: bytes, idx: int) -> Optional[Tuple[int, int]]:
+        """Parse `test %r64,%r64; je ...`, returning ``(jcc_end, target)``.
+
+        ``jcc_end`` is the offset just past the jump; ``target`` is absolute.
+        """
+        if idx + 4 > len(blob) or blob[idx:idx + 2] != b"\x48\x85":
+            return None
+        if (blob[idx + 2] & 0xC0) != 0xC0:  # require register-direct test
+            return None
+        parsed = Unlocker._parse_jcc(blob, idx + 3)
+        if parsed is None:
+            return None
+        jcc_len, target = parsed
+        return idx + 3 + jcc_len, target
+
     def _find_settings_window_patched(self, fn: GoFunc, blob: bytes) -> Optional[Tuple[int, int]]:
         """Locate an already-applied ``mov ...,%rax; call ContextWindowChoice; ...`` site."""
         try:
@@ -841,11 +953,17 @@ class Unlocker:
             rel = struct.unpack_from("<i", blob, i + mov_len + 1)[0]
             if fn.va + i + mov_len + 5 + rel != choice_va:
                 continue
-            tail = blob[i + mov_len + 5:]
-            if (len(tail) >= 11 and tail[0:3] == b"\x48\x85\xdb" and tail[3] == 0x74
-                    and tail[5:11] == bytes.fromhex("31 c9 31 ff c9 c3")):
-                hits.append((i, mov_len + 5 + 11))
-            elif tail[:6] == bytes.fromhex("31 c9 31 ff c9 c3"):
+            tail_off = i + mov_len + 5
+            tail = blob[tail_off:]
+            suffix = bytes.fromhex("31 c9 31 ff c9 c3")
+            parsed = self._parse_test_then_jcc(blob, tail_off)
+            if parsed is not None:
+                jcc_end, _target = parsed
+                rel_end = jcc_end - tail_off
+                if blob[jcc_end:jcc_end + len(suffix)] == suffix:
+                    hits.append((i, mov_len + 5 + rel_end + len(suffix)))
+                    continue
+            if tail[:6] == suffix:
                 hits.append((i, mov_len + 5 + 6))
             elif tail[:2] == bytes.fromhex("c9 c3"):
                 hits.append((i, mov_len + 5 + 2))
@@ -884,21 +1002,25 @@ class Unlocker:
         new_bytes = bytes(mov) + b"\xe8" + struct.pack("<i", rel)
 
         if layout.fallback:
-            # Keep the upstream default for API-key providers: if settings.json
-            # has no preset, jump to the branch the original `je` skipped to.
+            # Keep the upstream default (512K for gemini_api_key providers): if
+            # settings.json has no preset, jump to the branch the original `je`
+            # skipped to.  Both the upstream and our own jump may need a rel32
+            # encoding once the function grows (1.5.28 does).
             after = i + len(layout.pattern)
-            if blob[after:after + 2] != b"\x48\x85" or blob[after + 3] != 0x74:
+            parsed = self._parse_test_then_jcc(blob, after)
+            if parsed is None:
                 raise BinaryError(
                     f"settings-window: expected `test %r,%r; je` after the fallback branch "
                     f"in {short_symbol(fn.name)}"
                 )
-            target_idx = after + 5 + struct.unpack_from("<b", blob, after + 4)[0]
-            rel8 = target_idx - (i + len(new_bytes) + 3 + 2)
-            if not (-128 <= rel8 <= 127):
-                raise BinaryError(f"settings-window: upstream fallback out of rel8 range ({rel8})")
-            new_bytes += bytes.fromhex("48 85 db 74") + struct.pack("<b", rel8)
+            _jcc_end, target_idx = parsed
+
+            new_bytes += bytes.fromhex("48 85 db")  # test %rbx,%rbx (settings preset?)
+            je_off = len(new_bytes)
+            # target_idx and i are blob offsets (not VAs).
+            new_bytes += self._encode_jcc_near(target_idx - (i + je_off))
             new_bytes += bytes.fromhex("31 c9 31 ff c9 c3")
-            if i + len(new_bytes) > target_idx:
+            if i < target_idx < i + len(new_bytes):
                 raise BinaryError(
                     f"settings-window: replacement would overwrite the upstream fallback "
                     f"in {short_symbol(fn.name)}"
