@@ -1,11 +1,11 @@
 # agy-context-unlock
 
-面向 Linux x86-64 版 `antigravity-cli`（`/usr/bin/agy`）的零依赖本地上下文预算解锁工具。
+面向 Linux x86-64 版 `antigravity-cli`（`/usr/bin/agy`）的单文件零依赖本地上下文预算解锁工具。
 
-- 解除本地 `256K` 自动压缩限制，支持 Google OAuth 原生通道与企业网关自定义模型。
-- 恢复交互式 `/model` 菜单的 `[Tab] Context` 档位切换与 `settings.json` 持久化闭环。
-- 打通 `agy acp` 无头模式（如 **Kettu**）对 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量的支持。
-- 仅依赖 Python 3 标准库，通过 Go 符号表动态定位 5 处补丁位点，先内存预演校验、后原子写盘与备份轮换。
+- 解除本地 `256K` 自动压缩门禁，适用于 Google OAuth 原生通道与企业网关自定义模型。
+- 恢复交互式 `/model` 菜单的 `[Tab] Context` 档位切换与 `settings.json` 持久化读取闭环。
+- 为无头模式 `agy acp`（如 **Kettu**）补充 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量兜底。
+- 仅依赖 Python 3 标准库，通过 Go `pclntab` 符号表与唯一指令结构动态定位 5 处核心补丁，内存全量校验通过后原子更新单份备份并写盘，任一位点失配即中止且不写入磁盘。
 
 ---
 
@@ -20,9 +20,8 @@ cd ~/agy-context-unlock
 # 1. 只读检查补丁位点（不修改任何文件）
 python3 agy_context_unlock.py locate --binary /usr/bin/agy
 
-# 2. 原地修补 /usr/bin/agy（自动备份原版；已收录构建无需 --allow-unknown）
-sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch \
-  --binary /usr/bin/agy --in-place --yes --allow-system --allow-unknown
+# 2. 原地修补 /usr/bin/agy（在同目录维护单份 /usr/bin/agy.agy-unlock-backup）
+sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place
 
 # 3. 校验修补结果（末行应为 [+] verified: 5/5 patched）
 python3 agy_context_unlock.py verify --binary /usr/bin/agy
@@ -30,89 +29,54 @@ python3 agy_context_unlock.py verify --binary /usr/bin/agy
 
 ### 2. 启用高预算窗口
 
-- **交互式 CLI（`agy` / `agy -p`）**
-  - 启动 `agy` 后输入 `/model`，按 `Tab` 将 `Context` 切至 `900K`（或 `512K`）并按 `Enter` 确认。
-  - 该选项会自动写入 `~/.gemini/antigravity-cli/settings.json`（亦可手动设置 `"contextWindow": "900K"`）并持久生效。
-- **Kettu（`agy acp` 无头模式）**
-  - `agy acp` 不读取交互式 `settings.json`，需通过环境变量传入上限（未设置时维持原厂默认行为）。
-  - 在 Shell 或用户会话环境（如 `~/.profile`、`~/.zshrc`、`~/.bashrc` 或 `~/.config/environment.d/*.conf`）中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或 `900000`，`K` 须大写）。
-  - 在 Kettu 中点击 **设置 → Harness → 重新加载环境**（或重启 Kettu），随后**新开会话**即可生效。
-  - 在 **设置 → Harness → Google Antigravity** 中确认 **程序** 使用已修补的 `/usr/bin/agy`，并留意 **自动更新** 不会切换到 ACP Registry 的未修补副本。
+- **交互式 CLI（`agy` / `agy -p`）**：在 `/model` 中按 `Tab` 切换 `Context` 档位（`256K` / `512K` / `900K`）并按 `Enter` 确认，配置会自动写入 `~/.gemini/antigravity-cli/settings.json` 并在后续启动生效。
+- **无头 ACP 模式（`agy acp`，如 Kettu）**：该模式不读取交互式 `settings.json`，需在用户运行环境中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或整数 `900000`，`K` 须大写）；未设置时维持上游默认行为。
+- 交互式优先级、Kettu 环境重载与完整配置步骤见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#13-补丁生效后的窗口配置方式交互式与-acp-无头模式)。
 
 > [!WARNING]
-> **请勿运行可写路径上的修补副本**：`agy` 内置后台自动更新器会覆盖同路径的可写二进制文件。请原地修补 `root:root` 拥有的 `/usr/bin/agy`，或采用免 root 的 `install --patch`（自动 `chmod 0555`）并配合 `AGY_CLI_DISABLE_AUTO_UPDATE=1`。
+> **请勿运行普通用户可写路径上的修补副本**：`agy` 内置后台自动更新器可能覆盖同路径的可写二进制文件。建议原地修补 `root:root` 拥有的 `/usr/bin/agy`；若使用 `--out` 生成独立副本，请自行保护写权限或设置 `AGY_CLI_DISABLE_AUTO_UPDATE=1`。
 
 ---
 
-## 日常升级、还原与命令速查
+## 日常升级、还原与进阶命令
 
-软件包升级 `antigravity-cli` 后，重新执行一次原地修补即可（脚本会自动轮换旧版备份，避免 `restore` 误降级）：
+软件包升级 `antigravity-cli` 后，重新执行一次原地修补即可（工具会对新的干净原版原子替换同目录单份 `.agy-unlock-backup`）：
 
 ```bash
 # 升级后重新修补
-sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch \
-  --binary /usr/bin/agy --in-place --yes --allow-system --allow-unknown
+sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place
 
-# 卸载还原为原版二进制
+# 从单份备份原子还原
 sudo python3 ~/agy-context-unlock/agy_context_unlock.py restore --binary /usr/bin/agy
 ```
 
-<details>
-<summary><b>可选：配置 Arch Linux / Pacman 升级自动修补 Hook</b></summary>
-
-Pacman Hook 由 `libalpm` 以 `root` 直接调用且不展开 `~` / `$HOME`，需先将脚本安装至系统只读目录：
-
-```bash
-sudo install -D -o root -g root -m 0755 \
-  ~/agy-context-unlock/agy_context_unlock.py \
-  /usr/local/share/agy-context-unlock/agy_context_unlock.py
-
-sudo mkdir -p /etc/pacman.d/hooks
-sudo python3 /usr/local/share/agy-context-unlock/agy_context_unlock.py pacman-hook \
-  --script-path /usr/local/share/agy-context-unlock/agy_context_unlock.py \
-  --write /etc/pacman.d/hooks/99-agy-context-unlock.hook
-```
-
-</details>
-
-| 子命令 | 用途说明 |
-|---|---|
-| `locate --binary /usr/bin/agy` | 只读检查 Go 符号表与补丁位点状态 |
-| `patch --binary /usr/bin/agy --in-place --yes --allow-system [--allow-unknown]` | 原地应用 5 处核心补丁（加 `--dry-run` 仅预演不写盘） |
-| `verify --binary /usr/bin/agy` | 只读校验 5 处必选补丁是否均已生效 |
-| `restore --binary /usr/bin/agy` | 从同目录备份原子还原原版二进制 |
-| `pacman-hook --script-path <绝对路径> --write <Hook路径>` | 生成并写入 Pacman `PostTransaction` 自动修补 Hook |
-| `install --patch --scope all --window 900000 [--allow-unknown]` | 可选方式（免 root）：在 `~/.local` 生成只读副本与 `agy-unlock` 启动器 |
-
-全部命令选项、验证脚本（`tools/gdb_verify.py`、`verify_live.py`、`tools/mitm_capture.py`）与离线单测见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md)。
+- 全部 5 个子命令（`locate`、`patch`、`verify`、`restore`、`pacman-hook`）及参数说明见 [子命令速查表](docs/cli-and-support-scope.md#11-子命令速查表)。
+- Arch Linux / Pacman 升级自动修补 Hook（可选方式）部署步骤见 [Pacman Hook 配置说明](docs/cli-and-support-scope.md#15-部署方式二可选arch-linux--pacman-升级自动修补-hook)。
+- 离线单测与辅助验证脚本（`tools/gdb_verify.py`、`verify_live.py`、`tools/mitm_capture.py`）见 [第 2 节验证工具说明](docs/cli-and-support-scope.md#2-验证抓包与离线测试工具)。
 
 ---
 
 ## 兼容性
 
-- **适用范围**：Linux x86-64 命令行版 `/usr/bin/agy`（不适用于桌面端 IDE），仅需 Python 3 标准库。
-- **版本支持与 Tag**：
-  - `main`：持续维护分支，支持 `antigravity-cli >= 1.5.3`。
-  - `v1.5.28`：最新已验证里程碑，覆盖 `1.5.3`–`1.5.28`（新增 `1.5.28` 的 rel32 上游兜底跳转适配）。
-  - `v1.5.19`：上一已验证里程碑，覆盖 `1.5.3`–`1.5.19`。
-  - `v1.5.18`：更早的里程碑，覆盖 `1.5.3`–`1.5.18`。
-  - `v1.5.5`：历史补丁线，覆盖 `1.5.1`–`1.5.5`（不含 `acp-override`）。
-- **兼容性自检**：运行 `python3 agy_context_unlock.py locate --binary /usr/bin/agy` 即可确认当前版本是否可修补，未收录构建在 `patch` 时追加 `--allow-unknown`。完整版本段矩阵见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#41-支持范围与版本归档策略)。
-- **模型安全钳位**：设为 `900K` 后，引擎仍按 `min(设定值, MaxTokens - MaxOutputTokens)` 保护输出预留，各模型家族（`Argon` / `Flash`、`Claude 5.5`、`Carbon` / `Neon` 及企业网关模型）的生效上界见 [《原理与使用指南》](docs/overview-and-guide.md)。
+- **适用范围**：Linux x86-64 命令行版 `/usr/bin/agy`（不适用于桌面端 IDE），主脚本仅需 Python 3 标准库。
+- **`main` 与历史归档 Tag**：
+  - `main`：面向 `antigravity-cli` `1.5.19+` 的单一指令布局（支持 `settings-window` 上游兜底 `je` 的 `rel8`/`rel32` 编码）；未来上游版本若改变符号或指令结构，脚本会直接报错退出且不写入磁盘（不预设尚未发布的未来版本均已实测通过）。
+  - `v1.5.28`：精简治理前的归档版本，保留 `1.5.3`–`1.5.28` 多布局、静态构建表、`self-test`、`install` 启动器与 `default-clamp`，与当前 `main` 不等同。
+  - `v1.5.19`、`v1.5.18`、`v1.5.5`：更早阶段的历史归档标签。
+- 完整支持范围、历史标签对照与退出码见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#41-支持范围与版本归档策略)。
+- 引擎下游仍按 `min(设定值, MaxTokens - MaxOutputTokens)` 保护输出预留，各模型家族生效上界（历史实测样本）见 [《原理与使用指南》](docs/overview-and-guide.md#14-不同模型家族与思考强度的官方-maxoutputtokens-差异)。
 
 ---
 
 ## 文档导航
 
-详细原理、底层汇编、全部命令选项与双通道取证报告均收纳于 [`docs/`](docs/)：
-
 | 文档 | 内容概要 |
 |---|---|
-| **[《原理与使用指南》](docs/overview-and-guide.md)** | 本地压缩触发机制、三种 Token 口径、持久化闭环、Kettu ACP 兜底与双通道对比 |
-| **[《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md)** | 全部命令选项、部署方式、版本段实测矩阵、验证工具、退出码契约与故障排查 |
-| **[《二进制补丁与脚本实现详解》](docs/binary-patch-internals.md)** | ELF64 + Go `pclntab` 符号解析、5 处核心补丁汇编对比与跨版本布局演进 |
-| **[《技术报告：Google OAuth 原生通道》](docs/mechanism-native-oauth.md)** | 原生通道代码路径、`ContextWindowMetadata` 构造汇编、TLS 抓包与逐轮实测 |
-| **[《技术报告：企业网关通道》](docs/mechanism-enterprise-gateway.md)** | `/v1beta` 网关自定义模型推导链路、反向代理抓包与多模型对比实验 |
+| **[《原理与使用指南》](docs/overview-and-guide.md)** | 本地压缩触发机制、三种 Token 口径、当前 `1.5.19+` 读取链路、ACP 兜底与历史双通道对比 |
+| **[《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md)** | 全部 5 个子命令选项、Kettu 完整配置、部署与还原、验证工具、退出码契约与故障排查 |
+| **[《二进制补丁与脚本实现详解》](docs/binary-patch-internals.md)** | ELF64 / Go `pclntab` 解析、统一补丁规格与 5 处核心补丁汇编及相对跳转计算 |
+| **[《技术报告：Google OAuth 原生通道》](docs/mechanism-native-oauth.md)** | 历史取证报告（`1.5.1` 原始样本）：原生通道路径、TLS 抓包与逐轮实测数据 |
+| **[《技术报告：企业网关通道》](docs/mechanism-enterprise-gateway.md)** | 历史取证报告（`1.5.1` 原始样本）：`/v1beta` 网关自定义模型推导链路与对比实验 |
 
 ---
 

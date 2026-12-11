@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agy-context-unlock: unlock >256K context window in antigravity-cli (agy).
 
-Verified mechanism (antigravity-cli 1.5.17 .. 1.5.28, Linux x86-64)
----------------------------------------------------------
+Verified mechanism (antigravity-cli 1.5.19+, Linux x86-64)
+----------------------------------------------------------
 1. Context auto-compaction (checkpointing) in ``agy`` is triggered **locally by
    the CLI client** (``checkpoint.shouldCheckpoint`` /
    ``checkpoint.MaybeCreateCheckpoint``), not enforced as a 256K hard cap by the
@@ -15,49 +15,31 @@ Verified mechanism (antigravity-cli 1.5.17 .. 1.5.28, Linux x86-64)
    ``types.FeatureFlagReader`` provider that is always nil in public builds.
    The whitelist gate in front of it also only accepts ``"Gemini 4 Argon"``.
 
-Supported layouts
------------------
-``1.5.1`` .. ``1.5.13``
-    The whole resolver is ``store.(*Store).ContextWindow`` and returns a single
-    string.  The ``featureProvider`` load is ``mov 0xNNN(%rsp),%rcx`` followed by
-    ``mov 0x58(%rcx),%rcx`` (``0xb8`` on ``1.5.1``..``1.5.5``).
-``1.5.14`` .. ``1.5.18``
-    The body was renamed to ``store.(*Store).AutoCompactWindow`` and now returns
-    ``(window, source)`` -- four words -- while ``store.(*Store).ContextWindow``
-    is a 0x40-byte wrapper that tail-calls it.  The fallback branch is
-    ``mov 0x70(%rsp),%rdx`` + ``mov 0x58(%rdx),%rdx``, so the replacement also
-    has to zero the second pair of return registers (``%rcx``/``%rdi``).
-``1.5.19`` .. ``1.5.28+``
-    Same function, but the branch loads the feature provider into ``%rsi`` from
-    stack slot ``0x78`` and is followed by a new upstream default (``512K`` for
-    ``gemini_api_key`` providers).  The patch therefore returns early only when
-    ``settings.json`` actually carries a preset and otherwise jumps back to that
-    upstream branch, leaving the new default untouched.  From 1.5.28 the function
-    is large enough that this upstream ``je`` is encoded as a rel32 (``0f 84``)
-    instead of a rel8 (``74``); the patcher accepts both and emits whichever
-    encoding reaches the target.
-Both are located symbolically (see ``STORE_WINDOW_SYMBOLS`` and
-``SETTINGS_WINDOW_LAYOUTS``), never by hardcoded addresses.
+Supported layout (``1.5.19+``; older builds use Git tags ``v1.5.5`` .. ``v1.5.28``)
+-----------------------------------------------------------------------------------
+``store.(*Store).AutoCompactWindow`` returns ``(window, source)`` (four words).
+The fallback branch loads the feature provider into ``%rsi`` from a stack slot
+and is followed by an upstream default (``512K`` for ``gemini_api_key``
+providers).  The patch returns early only when ``settings.json`` carries a
+preset and otherwise jumps back to that upstream branch using rel8 or rel32
+``je`` depending on distance.  All targets are located symbolically, never by
+hardcoded addresses.
 
-What the five core binary patches do (~42 bytes total)
-------------------------------------------------------
+What the five core binary patches do
+------------------------------------
 1. ``ui-selector`` (``model.SelectorModel.offersContextWindow``, 6 bytes):
    Forces ``offersContextWindow()`` to return ``true`` so the Context selector
    (256K / 512K / 900K) is visible in ``/model`` for every model.
-2. ``store-gate`` (``store.(*Store).ContextWindow`` / ``AutoCompactWindow``, 5 bytes):
+2. ``store-gate`` (``store.(*Store).AutoCompactWindow``, 5 bytes):
    Replaces the whitelist-miss ``mov $-1, %rax`` with ``xor %rax, %rax`` + NOPs
    so every native Gemini and enterprise-gateway (``<gateway>/<model>``) custom
    model passes the gate.
-3. ``settings-window`` (same function, 15 bytes on ``<=1.5.13`` / 16 on ``1.5.14+``):
+3. ``settings-window`` (``store.(*Store).AutoCompactWindow``):
    Wires the post-env fallback branch to call
    ``store.(*Store).ContextWindowChoice``, which reads and validates
    ``settings.json``'s ``"contextWindow"`` (``"256K"`` / ``"512K"`` /
-   ``"900K"``).  With this patch, ``settings.json`` and interactive ``/model``
-   selections work directly without requiring environment variables, while
+   ``"900K"``), jumping back to the upstream default when unset, while
    ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` retains highest priority when set.
-   The instruction shape of this branch differs per release family, so the
-   patcher matches one of several wildcarded layouts instead of one fixed
-   byte string (see ``SETTINGS_WINDOW_LAYOUTS``).
 4. ``model-gate`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 1 byte):
    Changes the ``proto.Equal`` conditional jump (``jne`` -> ``jmp``) so any
    non-zero resolved context window is unconditionally written into
@@ -72,10 +54,6 @@ What the five core binary patches do (~42 bytes total)
    and ``"900000"``).  Interactive TUI behavior is unchanged whenever
    ``ServerBackend.ContextWindow()`` is non-empty, and when the env var is unset
    it falls back cleanly to the original empty/default path.
-
-An optional 6th patch (``default-clamp``, enabled via ``--with-default-clamp``)
-raises the fallback ``min(x, 256000)`` cap in ``utils.GetCheckpointConfig`` to
-``1048576``.
 """
 
 from __future__ import annotations
@@ -84,41 +62,15 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import stat
 import struct
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 PROJECT_VERSION = "2.5.0"
-TARGET_VERSION = "1.5.28"
-TARGET_SHA256_PREFIX = "ac7c7ffdd49aad6a"
-# Builds whose layouts were verified locally.  Each entry is
-# ``sha256_prefix -> agy version``; ``--allow-unknown`` is only needed for
-# binaries that match none of them (the symbolic anchors still apply).
-KNOWN_BUILDS: Dict[str, str] = {
-    "ac7c7ffdd49aad6a": "1.5.28",
-    "fc82b2d1a2bd7e70": "1.5.27",
-    "e3750a6a1ff2fe92": "1.5.26",
-    "315ce537334df881": "1.5.22",
-    "e8f95b916fc56ee3": "1.5.21",
-    "f4fd2a6b777d25a1": "1.5.20",
-    "1030610322de1107": "1.5.19",
-    "7c96ad8c944c1a8d": "1.5.18",
-    "f3f384bd2c15a74a": "1.5.17",
-    "c3fd2c848abf88a2": "1.5.13",
-    "94104f028e6962fa": "1.5.12",
-    "01b063665007b709": "1.5.11",
-    "39816d49d5ab9222": "1.5.9",
-    "5df525a2d6908989": "1.5.7",
-    "7ca212748ca0dfda": "1.5.3",
-}
-GO_MAGICS = (0xFFFFFFF1, 0xFFFFFFF0)  # Go 1.18+ primary layout; 0xFFFFFFF0 kept as constant
-DEFAULT_WINDOW = 900_000
-MAX_WINDOW = 1_000_000
 
 SHF_EXECINSTR = 0x4
 PF_X = 0x1
@@ -138,14 +90,6 @@ def patch_error_text(p: Patch, exc: Exception) -> str:
 def short_symbol(name: str) -> str:
     """``google3/.../store/store.(*Store).AutoCompactWindow`` -> ``store.(*Store).AutoCompactWindow``."""
     return name.rsplit("/", 1)[-1]
-
-
-def identify_build(sha256: str) -> Optional[str]:
-    """Return the agy version whose layout table matches ``sha256``, if known."""
-    for prefix, version in KNOWN_BUILDS.items():
-        if sha256.startswith(prefix):
-            return version
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +114,6 @@ class Segment:
     offset: int
     vaddr: int
     filesz: int
-    memsz: int
 
 
 class ELFFile:
@@ -216,10 +159,10 @@ class ELFFile:
     def _read_segments(self) -> None:
         for i in range(self.phnum):
             base = self.phoff + i * self.phentsize
-            p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _align = struct.unpack_from(
+            p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _align = struct.unpack_from(
                 "<IIQQQQQQ", self.data, base
             )
-            self.segments.append(Segment(p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz))
+            self.segments.append(Segment(p_type, p_flags, p_offset, p_vaddr, p_filesz))
 
     def section(self, name: str) -> Optional[Section]:
         for s in self.sections:
@@ -227,22 +170,12 @@ class ELFFile:
                 return s
         return None
 
-    def va_to_off(self, va: int) -> Optional[int]:
+    def va_to_off(self, va: int, executable: bool = False) -> Optional[int]:
         for s in self.sections:
-            if s.sh_type != 8 and s.addr and s.addr <= va < s.addr + s.size:
+            if s.sh_type != 8 and (not executable or (s.flags & SHF_EXECINSTR)) and s.addr and s.addr <= va < s.addr + s.size:
                 return s.offset + (va - s.addr)
         for seg in self.segments:
-            if seg.p_type == 1 and seg.vaddr <= va < seg.vaddr + seg.filesz:
-                return seg.offset + (va - seg.vaddr)
-        return None
-
-    def va_to_off_exec(self, va: int) -> Optional[int]:
-        """Map VA to file offset only if it lands inside an executable section or segment."""
-        for s in self.sections:
-            if s.sh_type != 8 and (s.flags & SHF_EXECINSTR) and s.addr and s.addr <= va < s.addr + s.size:
-                return s.offset + (va - s.addr)
-        for seg in self.segments:
-            if seg.p_type == 1 and (seg.flags & PF_X) and seg.vaddr <= va < seg.vaddr + seg.filesz:
+            if seg.p_type == 1 and (not executable or (seg.flags & PF_X)) and seg.vaddr <= va < seg.vaddr + seg.filesz:
                 return seg.offset + (va - seg.vaddr)
         return None
 
@@ -277,7 +210,6 @@ class ELFFile:
 class GoFunc:
     name: str
     entryoff: int
-    funcoff: int
     va: int
     end: int
 
@@ -298,6 +230,14 @@ class GoSymbols:
         self.funcs = self._build()
 
     # -- discovery ---------------------------------------------------------
+    def _moduledata_texts(self, pclntab_va: int):
+        for slot, addend in self.relocs.items():
+            if addend == pclntab_va:
+                minpc = self.relocs.get(slot + 0xA0)
+                text = self.relocs.get(slot + 0xB0)
+                if minpc and text and minpc == text:
+                    yield text
+
     def _find_pclntab(self) -> Tuple[int, int, int]:
         data = self.data
         candidates = []
@@ -328,15 +268,7 @@ class GoSymbols:
             if i + pcln_off + (nfunc + 1) * 8 > len(data):
                 continue
             va = self.elf.off_to_va(i)
-            has_moduledata = False
-            if va is not None:
-                for slot, addend in self.relocs.items():
-                    if addend == va:
-                        minpc = self.relocs.get(slot + 0xA0)
-                        text = self.relocs.get(slot + 0xB0)
-                        if minpc and text and minpc == text:
-                            has_moduledata = True
-                            break
+            has_moduledata = va is not None and any(self._moduledata_texts(va))
             candidates.append((has_moduledata, nfunc, i, min_lc))
         if not candidates:
             raise BinaryError("Go pclntab not found")
@@ -348,12 +280,8 @@ class GoSymbols:
     def _find_text_base(self) -> int:
         # 1) preferred: moduledata found through the RELATIVE relocation that
         #    points at pclntab.  moduledata layout: +0 pclntab, +0xa0 minpc, +0xb0 text.
-        for slot, addend in self.relocs.items():
-            if addend != self.pclntab_va:
-                continue
-            minpc = self.relocs.get(slot + 0xA0)
-            text = self.relocs.get(slot + 0xB0)
-            if minpc and text and minpc == text and self._plausible_base(text):
+        for text in self._moduledata_texts(self.pclntab_va):
+            if self._plausible_base(text):
                 return text
         # 2) header textStart (non-PIE builds)
         header_text = struct.unpack_from("<Q", self.data, self.pclntab_off + 24)[0]
@@ -369,7 +297,7 @@ class GoSymbols:
         raise BinaryError("cannot determine Go text base")
 
     def _plausible_base(self, base: int) -> bool:
-        if self.elf.va_to_off_exec(base) is None:
+        if self.elf.va_to_off(base, executable=True) is None:
             return False
         ok = 0
         total = 0
@@ -377,7 +305,7 @@ class GoSymbols:
             if i + 1 > self.nfunc:
                 continue
             eo, _ = struct.unpack_from("<II", self.data, self.pcln_off + i * 8)
-            off = self.elf.va_to_off_exec(base + eo)
+            off = self.elf.va_to_off(base + eo, executable=True)
             if off is None or off >= len(self.data):
                 continue
             total += 1
@@ -406,12 +334,12 @@ class GoSymbols:
                 continue
             entries.append((eo, fo, name))
         entries.sort()
-        for idx, (eo, fo, name) in enumerate(entries):
+        for idx, (eo, _fo, name) in enumerate(entries):
             end = entries[idx + 1][0] if idx + 1 < len(entries) else eo + 0x1000
             va = self.text_base + eo
             prev = funcs.get(name)
             if prev is None or va < prev.va:
-                funcs[name] = GoFunc(name, eo, fo, va, self.text_base + end)
+                funcs[name] = GoFunc(name, eo, va, self.text_base + end)
         return funcs
 
     # -- lookup ------------------------------------------------------------
@@ -434,33 +362,16 @@ class GoSymbols:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+InspectResult = Tuple[str, int, int, bytes]
+PatchInspector = Callable[["Unlocker", "Patch", GoFunc, int, bytes], InspectResult]
+
+
+@dataclass(frozen=True)
 class Patch:
     key: str
     symbol: str
-    old: bytes
-    new: bytes
     description: str
-    optional: bool = False
-    occurrence: int = 0  # 0 = must be exactly one
-
-
-# ---------------------------------------------------------------------------
-# store.(*Store) context-window layouts (version families)
-# ---------------------------------------------------------------------------
-
-# The whitelist gate and the ``settings.json`` fallback live in the function
-# that resolves the auto-compact window.  That function was renamed in the
-# 1.5.14 refactor, so both names are probed (newest first) and the one that
-# actually contains the gate signature wins.
-STORE_WINDOW_SYMBOLS: Tuple[str, ...] = (
-    "store.(*Store).AutoCompactWindow",  # 1.5.14+
-    "store.(*Store).ContextWindow",      # 1.5.1 .. 1.5.13
-)
-
-# ``mov $-1,%rax; test %rax,%rax; jl <empty>`` -- the one-model whitelist miss.
-GATE_OLD = bytes.fromhex("48 c7 c0 ff ff ff ff 48 85 c0 7c")
-GATE_NEW = bytes.fromhex("48 31 c0 90 90 90 90 48 85 c0 7c")
+    inspect: PatchInspector
 
 
 def wildcard_pattern(spec: str) -> Tuple[Optional[int], ...]:
@@ -481,253 +392,16 @@ def match_pattern(blob: bytes, pattern: Tuple[Optional[int], ...], start: int = 
     return hits
 
 
-@dataclass(frozen=True)
-class SettingsWindowLayout:
-    """Instruction shape of the ``no env override -> feature flag`` fallback."""
-
-    label: str
-    pattern: Tuple[Optional[int], ...]
-    mov_len: int  # length of the ``mov disp(%rsp),%reg`` that loads the Store
-    # ``True``: when settings.json has no preset, jump to the upstream branch
-    # that the original ``test/je`` skipped to (1.5.19 added a real default
-    # there, so returning early would drop it).  ``False``: always return.
-    fallback: bool = False
-
-
-SETTINGS_WINDOW_LAYOUTS: Tuple[SettingsWindowLayout, ...] = (
-    # 1.5.19+  (store.(*Store).AutoCompactWindow)
-    #   mov 0x78(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
-    SettingsWindowLayout(
-        "1.5.19+", wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??"), 5, fallback=True
-    ),
-    # 1.5.14 .. 1.5.18  (store.(*Store).AutoCompactWindow)
-    #   mov 0x70(%rsp),%rdx ; mov 0x58(%rdx),%rdx
-    SettingsWindowLayout("1.5.14-1.5.18", wildcard_pattern("48 8b 54 24 ?? 48 8b 52 ??"), 5),
-    # 1.5.7 .. 1.5.13  (store.(*Store).ContextWindow)
-    #   mov 0x108(%rsp),%rcx ; mov 0x58(%rcx),%rcx
-    SettingsWindowLayout("1.5.7-1.5.13", wildcard_pattern("48 8b 8c 24 ?? ?? ?? ?? 48 8b 49 ??"), 8),
-    # 1.5.1 .. 1.5.5  (featureProvider sat at +0xb8)
-    #   mov 0x108(%rsp),%rcx ; mov 0xb8(%rcx),%rcx
-    SettingsWindowLayout("1.5.1-1.5.5", wildcard_pattern("48 8b 8c 24 ?? ?? ?? ?? 48 8b 89 ?? ?? ??"), 8),
-)
-
-
-# ---------------------------------------------------------------------------
-# Verified anchor addresses (self-test)
-# ---------------------------------------------------------------------------
-
-# Keyed by the first 16 hex chars of the binary's SHA256.  ``self-test`` only
-# compares addresses for builds listed here; for any other build it falls back
-# to the structural checks (patch signatures + byte accounting), which are what
-# actually matter for correctness.
-ANCHORS_BY_BUILD: Dict[str, Dict[str, int]] = {
-    "f4fd2a6b777d25a1": {  # agy 1.5.20
-        "model.SelectorModel.offersContextWindow": 0x0b46bc80,
-        "store.(*Store).ContextWindowChoice": 0x0b1a88a0,
-        "store.(*Store).AutoCompactWindow": 0x0b1a88e0,
-        "store.(*Store).ContextWindow": 0x0b1a8b40,
-        "store.AutoCompactOverrideSpec": 0x0b1a7ac0,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a21d340,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a2322c0,
-        "utils.GetCheckpointConfig": 0x08d695e0,
-    },
-    "e8f95b916fc56ee3": {  # agy 1.5.21
-        "model.SelectorModel.offersContextWindow": 0x0b5fd780,
-        "store.(*Store).ContextWindowChoice": 0x0b337920,
-        "store.(*Store).AutoCompactWindow": 0x0b337960,
-        "store.(*Store).ContextWindow": 0x0b337bc0,
-        "store.AutoCompactOverrideSpec": 0x0b336b40,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a381a20,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a396760,
-        "utils.GetCheckpointConfig": 0x08e98ee0,
-    },
-    "315ce537334df881": {  # agy 1.5.22
-        "model.SelectorModel.offersContextWindow": 0x0b775520,
-        "store.(*Store).ContextWindowChoice": 0x0b4b1540,
-        "store.(*Store).AutoCompactWindow": 0x0b4b1580,
-        "store.(*Store).ContextWindow": 0x0b4b17e0,
-        "store.AutoCompactOverrideSpec": 0x0b4b0760,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a4be480,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a4d31c0,
-        "utils.GetCheckpointConfig": 0x08f816e0,
-    },
-    "e3750a6a1ff2fe92": {  # agy 1.5.26
-        "model.SelectorModel.offersContextWindow": 0x0d371900,
-        "store.(*Store).ContextWindowChoice": 0x0d0711e0,
-        "store.(*Store).AutoCompactWindow": 0x0d071220,
-        "store.(*Store).ContextWindow": 0x0d071480,
-        "store.AutoCompactOverrideSpec": 0x0d070400,
-        "backend.ContextWindow.MaxTokenLimit": 0x0c2c6a60,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c2dc400,
-        "utils.GetCheckpointConfig": 0x0a244dc0,
-    },
-    "fc82b2d1a2bd7e70": {  # agy 1.5.27
-        "model.SelectorModel.offersContextWindow": 0x0d605b80,
-        "store.(*Store).ContextWindowChoice": 0x0d2fea20,
-        "store.(*Store).AutoCompactWindow": 0x0d2fea60,
-        "store.(*Store).ContextWindow": 0x0d2fecc0,
-        "store.AutoCompactOverrideSpec": 0x0d2fdc40,
-        "backend.ContextWindow.MaxTokenLimit": 0x0c505e20,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c51b860,
-        "utils.GetCheckpointConfig": 0x0a3df0a0,
-    },
-    "ac7c7ffdd49aad6a": {  # agy 1.5.28
-        "model.SelectorModel.offersContextWindow": 0x0d98a580,
-        "store.(*Store).ContextWindowChoice": 0x0d63b260,
-        "store.(*Store).AutoCompactWindow": 0x0d63b2a0,
-        "store.(*Store).ContextWindow": 0x0d63b500,
-        "store.AutoCompactOverrideSpec": 0x0d63a6e0,
-        "backend.ContextWindow.MaxTokenLimit": 0x0c7b3280,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0c7ca940,
-        "utils.GetCheckpointConfig": 0x0a5e8a80,
-    },
-    "1030610322de1107": {  # agy 1.5.19
-        "model.SelectorModel.offersContextWindow": 0x0b435f60,
-        "store.(*Store).ContextWindowChoice": 0x0b178000,
-        "store.(*Store).AutoCompactWindow": 0x0b178040,
-        "store.(*Store).ContextWindow": 0x0b1782a0,
-        "store.AutoCompactOverrideSpec": 0x0b177220,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a1edc20,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a202a60,
-        "utils.GetCheckpointConfig": 0x08d3d260,
-    },
-    "7c96ad8c944c1a8d": {  # agy 1.5.18
-        "model.SelectorModel.offersContextWindow": 0x0b394ce0,
-        "store.(*Store).ContextWindowChoice": 0x0b0d79a0,
-        "store.(*Store).AutoCompactWindow": 0x0b0d79e0,
-        "store.(*Store).ContextWindow": 0x0b0d7ba0,
-        "store.AutoCompactOverrideSpec": 0x0b0d6bc0,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a16afa0,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a17fde0,
-        "utils.GetCheckpointConfig": 0x08cdd280,
-    },
-    "f3f384bd2c15a74a": {  # agy 1.5.17
-        "model.SelectorModel.offersContextWindow": 0x0b1e6b80,
-        "store.(*Store).ContextWindowChoice": 0x0af29a60,
-        "store.(*Store).AutoCompactWindow": 0x0af29aa0,
-        "store.(*Store).ContextWindow": 0x0af29c60,
-        "store.AutoCompactOverrideSpec": 0x0af28c80,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a014140,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a028fa0,
-        "utils.GetCheckpointConfig": 0x08bbd6e0,
-    },
-    "c3fd2c848abf88a2": {  # agy 1.5.13
-        "model.SelectorModel.offersContextWindow": 0x0abdebc0,
-        "store.(*Store).ContextWindowChoice": 0x0a93a440,
-        "store.(*Store).ContextWindow": 0x0a93a480,
-        "store.AutoCompactOverrideSpec": 0x0a93a1a0,
-        "backend.ContextWindow.MaxTokenLimit": 0x099559a0,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x09969740,
-        "utils.GetCheckpointConfig": 0x088b9740,
-    },
-    "94104f028e6962fa": {  # agy 1.5.12
-        "model.SelectorModel.offersContextWindow": 0x0ab57f60,
-        "store.(*Store).ContextWindowChoice": 0x0a8b4e00,
-        "store.(*Store).ContextWindow": 0x0a8b4e40,
-        "store.AutoCompactOverrideSpec": 0x0a8b4b60,
-        "backend.ContextWindow.MaxTokenLimit": 0x09a02f60,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x09a16b60,
-        "utils.GetCheckpointConfig": 0x0886d780,
-    },
-    "01b063665007b709": {  # agy 1.5.11
-        "model.SelectorModel.offersContextWindow": 0x0aadc5e0,
-        "store.(*Store).ContextWindowChoice": 0x0a839aa0,
-        "store.(*Store).ContextWindow": 0x0a839ae0,
-        "store.AutoCompactOverrideSpec": 0x0a839800,
-        "backend.ContextWindow.MaxTokenLimit": 0x09995620,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x099a9220,
-        "utils.GetCheckpointConfig": 0x088152a0,
-    },
-    "39816d49d5ab9222": {  # agy 1.5.9
-        "model.SelectorModel.offersContextWindow": 0x0a843fa0,
-        "store.(*Store).ContextWindowChoice": 0x0a59d820,
-        "store.(*Store).ContextWindow": 0x0a59d860,
-        "store.AutoCompactOverrideSpec": 0x0a59d580,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a2142a0,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a227d00,
-        "utils.GetCheckpointConfig": 0x0860ac60,
-    },
-    "5df525a2d6908989": {  # agy 1.5.7
-        "model.SelectorModel.offersContextWindow": 0x0a6a03c0,
-        "store.(*Store).ContextWindowChoice": 0x0a3fdea0,
-        "store.(*Store).ContextWindow": 0x0a3fdee0,
-        "store.AutoCompactOverrideSpec": 0x0a3fdc00,
-        "backend.ContextWindow.MaxTokenLimit": 0x0a0789e0,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x0a08c3a0,
-        "utils.GetCheckpointConfig": 0x084f5ce0,
-    },
-    "7ca212748ca0dfda": {  # agy 1.5.3
-        "model.SelectorModel.offersContextWindow": 0x0a381480,
-        "store.(*Store).ContextWindowChoice": 0x0a12c2a0,
-        "store.(*Store).ContextWindow": 0x0a12c2e0,
-        "store.AutoCompactOverrideSpec": 0x0a12c000,
-        "backend.ContextWindow.MaxTokenLimit": 0x09d64e20,
-        "backend.(*ServerBackend).buildCascadeConfigInternal": 0x09d783c0,
-        "utils.GetCheckpointConfig": 0x08390860,
-    },
-}
-
-
-PATCHES: List[Patch] = [
-    Patch(
-        key="ui-selector",
-        symbol="model.SelectorModel.offersContextWindow",
-        old=bytes.fromhex("49 89 e4 49 81 ec"),
-        new=bytes.fromhex("b8 01 00 00 00 c3"),
-        description="Context chip: offersContextWindow() -> true",
-    ),
-    Patch(
-        key="store-gate",
-        # Resolved dynamically: AutoCompactWindow on 1.5.14+, ContextWindow before.
-        symbol="store.(*Store).AutoCompactWindow|store.(*Store).ContextWindow",
-        old=GATE_OLD,
-        new=GATE_NEW,
-        description="Context override: bypass the one-model whitelist gate",
-    ),
-    Patch(
-        key="settings-window",
-        # Signature is version-specific (see SETTINGS_WINDOW_LAYOUTS); the bytes
-        # below are only documentation for the 1.5.7 layout family.
-        symbol="store.(*Store).AutoCompactWindow|store.(*Store).ContextWindow",
-        old=bytes.fromhex("48 8b 8c 24 08 01 00 00 48 8b 49 58"),
-        new=bytes.fromhex("48 8b 84 24 08 01 00 00 e8 8e fe ff ff c9 c3"),
-        description="Context override: fall back to settings.json contextWindow (ContextWindowChoice)",
-    ),
-    Patch(
-        key="model-gate",
-        symbol="backend.(*ServerBackend).buildCascadeConfigInternal",
-        # Symbolic anchor: `call proto.Equal` followed by `test %al,%al; jne <exit_stub>`.
-        old=bytes.fromhex("84 c0 75 0a"),
-        new=bytes.fromhex("84 c0 eb 0a"),
-        description="Checkpoint override: drop the selected-model equality gate",
-    ),
-    Patch(
-        key="acp-override",
-        symbol="backend.(*ServerBackend).buildCascadeConfigInternal",
-        # Symbolic anchor: `call ServerBackend.ContextWindow` followed by
-        # `call MaxTokenLimit; test %eax,%eax; jne <exit_stub>; <exit_stub>` (19..22B).
-        old=bytes.fromhex("85 c0 75"),
-        # Prefix of the dynamically resolved 19..22-byte ACP env fallback sequence:
-        #   test %rbx,%rbx; jne +5; call AutoCompactOverrideSpec; call MaxTokenLimit;
-        #   test %eax,%eax; je <exit_stub>; [nop...]
-        new=bytes.fromhex("48 85 db 75 05"),
-        description="ACP fallback: read AGY_CLI_AUTO_COMPACT_OVERRIDE when ServerBackend.ContextWindow() is empty",
-    ),
-    Patch(
-        key="default-clamp",
-        symbol="utils.GetCheckpointConfig",
-        old=bytes.fromhex("81 fa 00 e8 03 00 be 00 e8 03 00"),
-        new=bytes.fromhex("81 fa 00 00 10 00 be 00 00 10 00"),
-        description="Default checkpoint cap: 256000 -> 1048576 (opt-in)",
-        optional=True,
-    ),
-]
+# 1.5.19+ fallback branch in store.(*Store).AutoCompactWindow:
+#   mov 0x78(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
+SETTINGS_WINDOW_PATTERN = wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??")
+SETTINGS_WINDOW_MOV_LEN = 5  # byte length of `mov disp8(%rsp),%rdx`
 
 
 @dataclass
 class PatchResult:
     patch: Patch
-    status: str  # applied | already | absent
+    status: str  # applied | already
     va: Optional[int] = None
     file_offset: Optional[int] = None
     detail: str = ""
@@ -739,8 +413,6 @@ class Unlocker:
         self.path = path
         self.data = bytearray(path.read_bytes())
         self.sha256 = hashlib.sha256(self.data).hexdigest()
-        self.build_version = identify_build(self.sha256)
-        self.is_target = self.build_version is not None
         self.elf = ELFFile(bytes(self.data))
         self.symbols = GoSymbols(self.elf)
         self.text_sec = self.elf.section(".text")
@@ -788,7 +460,44 @@ class Unlocker:
             raise BinaryError(f"{label}: expected 1 call to {target_sym} in {short_symbol(fn.name)}, found {len(hits)}")
         return hits[0]
 
-    def _inspect_model_gate(self, fn: GoFunc, start: int, blob: bytes) -> Tuple[str, int, int, bytes]:
+    @staticmethod
+    def _inspect_fixed(p: Patch, fn: GoFunc, start: int, blob: bytes, old: bytes, new: bytes) -> InspectResult:
+        if new in blob:
+            idx = blob.find(new)
+            return "patched", start + idx, fn.va + idx, new
+        hits = []
+        pos = 0
+        while True:
+            i = blob.find(old, pos)
+            if i < 0:
+                break
+            hits.append(i)
+            pos = i + 1
+        if not hits:
+            raise BinaryError(f"{p.key}: expected bytes not found in {p.symbol}")
+        if len(hits) != 1:
+            raise BinaryError(
+                f"{p.key}: expected exactly one match of {old.hex()} in {p.symbol}, found {len(hits)}"
+            )
+        i = hits[0]
+        return "clean", start + i, fn.va + i, new
+
+    def _inspect_ui_selector(self, p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
+        return self._inspect_fixed(
+            p, fn, start, blob,
+            bytes.fromhex("49 89 e4 49 81 ec"),
+            bytes.fromhex("b8 01 00 00 00 c3"),
+        )
+
+    def _inspect_store_gate(self, p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
+        # ``mov $-1,%rax; test %rax,%rax; jl <empty>`` -> ``xor %rax,%rax; nop*4; ...``
+        return self._inspect_fixed(
+            p, fn, start, blob,
+            bytes.fromhex("48 c7 c0 ff ff ff ff 48 85 c0 7c"),
+            bytes.fromhex("48 31 c0 90 90 90 90 48 85 c0 7c"),
+        )
+
+    def _inspect_model_gate(self, _p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
         """Locate `call proto.Equal; test %al,%al; (jne|jmp) <exit_stub>` symbolically."""
         peq_idx = self._find_unique_call(fn, blob, "proto.Equal", "model-gate")
         site_idx = peq_idx + 5
@@ -823,71 +532,43 @@ class Unlocker:
             + bytes.fromhex("85 c0 74") + struct.pack("<b", rel8_exit)
         )
 
-    def _resolve_patch_new_bytes(self, p: Patch, site_va: int) -> bytes:
-        """Compute dynamic target-relative machine code for call/branch patches."""
-        if p.key in ("model-gate", "acp-override", "settings-window"):
-            _state, _off, _va, new_bytes = self.inspect_patch(p)
-            return new_bytes
-        return p.new
+    def _inspect_acp_override(self, p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
+        cw_idx = self._find_unique_call(fn, blob, "backend.(*ServerBackend).ContextWindow", "acp-override")
+        site_idx = cw_idx + 5
+        site_va = fn.va + site_idx
+        # Accepts clean and patched states; borrows the exit stub VA without requiring model-gate to be applied first.
+        _mg_state, _mg_off, mg_va, _mg_new = self._inspect_model_gate(p, fn, start, blob)
+        core = self._build_acp_core(site_va, mg_va + 4)
+
+        if site_idx + 19 <= len(blob) and blob[site_idx:site_idx + 19] == core:
+            pad = 0
+            while pad <= 8 and site_idx + 19 + pad < len(blob) and blob[site_idx + 19 + pad] == 0x90:
+                pad += 1
+            if blob[site_idx + 19 + pad:site_idx + 19 + pad + 3] != b"\x89\x44\x24":
+                raise BinaryError("acp-override: patched sequence not followed by mov %eax, disp(%rsp)")
+            return "patched", start + site_idx, site_va, core + b"\x90" * pad
+
+        mtl_fn = self.symbols.find("backend.ContextWindow.MaxTokenLimit")
+        expected_call = b"\xe8" + struct.pack("<i", mtl_fn.va - (site_va + 5))
+        if blob[site_idx:site_idx + 5] != expected_call:
+            raise BinaryError(
+                f"acp-override: expected call MaxTokenLimit after ContextWindow "
+                f"(got {blob[site_idx:site_idx + 5].hex()}, want {expected_call.hex()})"
+            )
+        if blob[site_idx + 5:site_idx + 8] != b"\x85\xc0\x75":
+            raise BinaryError("acp-override: expected `test %eax,%eax; jne` after MaxTokenLimit")
+        skip_len = blob[site_idx + 8]
+        stub_len = self._validate_exit_stub(blob, site_idx + 9, "acp-override")
+        if skip_len != stub_len:
+            raise BinaryError(f"acp-override: jne displacement {skip_len:#x} != exit stub length {stub_len:#x}")
+        slot_len = 9 + skip_len
+        if slot_len < len(core):
+            raise BinaryError(f"acp-override: slot too small ({slot_len}B < {len(core)}B)")
+        if blob[site_idx + slot_len:site_idx + slot_len + 3] != b"\x89\x44\x24":
+            raise BinaryError("acp-override: slot not followed by mov %eax, disp(%rsp)")
+        return "clean", start + site_idx, site_va, core + b"\x90" * (slot_len - len(core))
 
     # -- store.(*Store) context-window helpers -----------------------------
-    def _patch_fn(self, p: Patch) -> GoFunc:
-        """Resolve the function a patch lives in (symbols move between releases)."""
-        if p.key in ("store-gate", "settings-window"):
-            return self._store_window_fn()
-        return self.symbols.find(p.symbol)
-
-    def patch_symbol(self, p: Patch) -> str:
-        """Name to display for a patch target (resolved, not the static hint)."""
-        if p.key in ("store-gate", "settings-window"):
-            try:
-                return short_symbol(self._store_window_fn().name)
-            except BinaryError:
-                return "store.(*Store).ContextWindow|AutoCompactWindow"
-        return p.symbol
-
-    def _store_window_fn(self) -> GoFunc:
-        """Return the function holding the one-model whitelist gate."""
-        tried = []
-        for name in STORE_WINDOW_SYMBOLS:
-            try:
-                fn = self.symbols.find(name)
-            except BinaryError:
-                continue
-            tried.append(name)
-            start, end = self.func_bytes(fn)
-            blob = bytes(self.data[start:end])
-            if GATE_OLD in blob or GATE_NEW in blob:
-                return fn
-        raise BinaryError(
-            "whitelist gate not found in " + (", ".join(short_symbol(t) for t in tried) or "any known symbol")
-        )
-
-    def _empty_return_target(self, fn: GoFunc, blob: bytes) -> Optional[int]:
-        """Offset of the shared ``xor eax,eax; xor ebx,ebx; ...; ret`` block."""
-        g = blob.find(GATE_OLD)
-        if g < 0:
-            g = blob.find(GATE_NEW)
-        if g < 0 or g + 12 > len(blob) or blob[g + 10] != 0x7C:
-            return None
-        target = g + 12 + struct.unpack_from("<b", blob, g + 11)[0]
-        if 0 <= target < len(blob):
-            return target
-        return None
-
-    def _store_window_return_arity(self, fn: GoFunc, blob: bytes) -> int:
-        """2 words (string) on <=1.5.13, 4 words (window + source spec) on 1.5.14+."""
-        target = self._empty_return_target(fn, blob)
-        if target is not None and target + 10 <= len(blob):
-            block = blob[target:target + 10]
-            if block[:4] == bytes.fromhex("31 c0 31 db"):
-                if block[4:6] == bytes.fromhex("c9 c3"):
-                    return 2
-                if block[4:8] == bytes.fromhex("89 c1 89 df"):
-                    return 4
-        # Fallback: the 1.5.14 refactor renamed the body to AutoCompactWindow.
-        return 4 if fn.name.endswith("AutoCompactWindow") else 2
-
     @staticmethod
     def _parse_jcc(blob: bytes, idx: int) -> Optional[Tuple[int, int]]:
         """Parse `je rel8` (74 cb) or `je rel32` (0f 84 cd) at blob[idx:].
@@ -932,110 +613,75 @@ class Unlocker:
         return idx + 3 + jcc_len, target
 
     def _find_settings_window_patched(self, fn: GoFunc, blob: bytes) -> Optional[Tuple[int, int]]:
-        """Locate an already-applied ``mov ...,%rax; call ContextWindowChoice; ...`` site."""
+        """Locate an already-applied 1.5.19+ ``settings-window`` patch site."""
         try:
             choice_va = self.symbols.find("store.(*Store).ContextWindowChoice").va
         except BinaryError:
             return None
+        suffix = bytes.fromhex("31 c9 31 ff c9 c3")
         hits: List[Tuple[int, int]] = []
-        for i in range(0, max(0, len(blob) - 16)):
-            if blob[i] != 0x48 or blob[i + 1] != 0x8B:
+        for i in range(0, max(0, len(blob) - 20)):
+            if blob[i:i + 4] != b"\x48\x8b\x44\x24" or blob[i + 5] != 0xE8:
                 continue
-            modrm = blob[i + 2]
-            if modrm == 0x84:    # mov disp32(%rsp),%rax
-                mov_len = 8
-            elif modrm == 0x44:  # mov disp8(%rsp),%rax
-                mov_len = 5
-            else:
+            rel = struct.unpack_from("<i", blob, i + 6)[0]
+            if fn.va + i + 10 + rel != choice_va:
                 continue
-            if blob[i + 3] != 0x24 or i + mov_len + 5 > len(blob) or blob[i + mov_len] != 0xE8:
-                continue
-            rel = struct.unpack_from("<i", blob, i + mov_len + 1)[0]
-            if fn.va + i + mov_len + 5 + rel != choice_va:
-                continue
-            tail_off = i + mov_len + 5
-            tail = blob[tail_off:]
-            suffix = bytes.fromhex("31 c9 31 ff c9 c3")
-            parsed = self._parse_test_then_jcc(blob, tail_off)
+            parsed = self._parse_test_then_jcc(blob, i + 10)
             if parsed is not None:
                 jcc_end, _target = parsed
-                rel_end = jcc_end - tail_off
                 if blob[jcc_end:jcc_end + len(suffix)] == suffix:
-                    hits.append((i, mov_len + 5 + rel_end + len(suffix)))
-                    continue
-            if tail[:6] == suffix:
-                hits.append((i, mov_len + 5 + 6))
-            elif tail[:2] == bytes.fromhex("c9 c3"):
-                hits.append((i, mov_len + 5 + 2))
+                    hits.append((i, jcc_end + len(suffix) - i))
         if len(hits) > 1:
             raise BinaryError(f"settings-window: multiple patched sites found in {short_symbol(fn.name)}")
         return hits[0] if hits else None
 
-    def _inspect_settings_window(self, fn: GoFunc, start: int, blob: bytes) -> Tuple[str, int, int, bytes]:
+    def _inspect_settings_window(self, _p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
         patched = self._find_settings_window_patched(fn, blob)
         if patched is not None:
             idx, size = patched
             return "patched", start + idx, fn.va + idx, bytes(blob[idx:idx + size])
 
-        matches: List[Tuple[SettingsWindowLayout, int]] = []
-        for layout in SETTINGS_WINDOW_LAYOUTS:
-            for i in match_pattern(blob, layout.pattern):
-                matches.append((layout, i))
+        matches = match_pattern(blob, SETTINGS_WINDOW_PATTERN)
         if not matches:
             raise BinaryError(
                 f"settings-window: expected bytes not found in {short_symbol(fn.name)}"
             )
         if len(matches) > 1:
-            where = ", ".join(f"{lay.label}+0x{i:x}" for lay, i in matches)
+            where = ", ".join(f"+0x{i:x}" for i in matches)
             raise BinaryError(f"settings-window: ambiguous fallback branch in {short_symbol(fn.name)}: {where}")
-        layout, i = matches[0]
+        i = matches[0]
 
         choice_fn = self.symbols.find("store.(*Store).ContextWindowChoice")
         site_va = fn.va + i
-        mov = bytearray(blob[i:i + layout.mov_len])
+        mov = bytearray(blob[i:i + SETTINGS_WINDOW_MOV_LEN])
         mov[2] &= 0xC7  # clear the ModRM.reg field -> %rax (first return register)
         if mov[3] != 0x24:
             raise BinaryError(f"settings-window: unexpected addressing mode in {short_symbol(fn.name)} ({bytes(mov).hex()})")
-        rel = choice_fn.va - (site_va + layout.mov_len + 5)
+        rel = choice_fn.va - (site_va + SETTINGS_WINDOW_MOV_LEN + 5)
         if not (-1 << 31 <= rel < 1 << 31):
             raise BinaryError(f"settings-window: ContextWindowChoice out of rel32 range ({rel:#x})")
         new_bytes = bytes(mov) + b"\xe8" + struct.pack("<i", rel)
 
-        if layout.fallback:
-            # Keep the upstream default (512K for gemini_api_key providers): if
-            # settings.json has no preset, jump to the branch the original `je`
-            # skipped to.  Both the upstream and our own jump may need a rel32
-            # encoding once the function grows (1.5.28 does).
-            after = i + len(layout.pattern)
-            parsed = self._parse_test_then_jcc(blob, after)
-            if parsed is None:
-                raise BinaryError(
-                    f"settings-window: expected `test %r,%r; je` after the fallback branch "
-                    f"in {short_symbol(fn.name)}"
-                )
-            _jcc_end, target_idx = parsed
-
-            new_bytes += bytes.fromhex("48 85 db")  # test %rbx,%rbx (settings preset?)
-            je_off = len(new_bytes)
-            # target_idx and i are blob offsets (not VAs).
-            new_bytes += self._encode_jcc_near(target_idx - (i + je_off))
-            new_bytes += bytes.fromhex("31 c9 31 ff c9 c3")
-            if i < target_idx < i + len(new_bytes):
-                raise BinaryError(
-                    f"settings-window: replacement would overwrite the upstream fallback "
-                    f"in {short_symbol(fn.name)}"
-                )
-            return "clean", start + i, site_va, new_bytes
-
-        if self._store_window_return_arity(fn, blob) >= 4:
-            # 1.5.14+ returns (window, source): zero the second string pair.
-            new_bytes += bytes.fromhex("31 c9 31 ff")
-        new_bytes += bytes.fromhex("c9 c3")
-
-        empty = self._empty_return_target(fn, blob)
-        if empty is not None and i < empty < i + len(new_bytes):
+        # Keep the upstream default (512K for gemini_api_key providers): if
+        # settings.json has no preset, jump to the branch the original `je`
+        # skipped to (rel8 or rel32 depending on distance).
+        parsed = self._parse_test_then_jcc(blob, i + len(SETTINGS_WINDOW_PATTERN))
+        if parsed is None:
             raise BinaryError(
-                f"settings-window: replacement would clobber the shared return block in {fn.name}"
+                f"settings-window: expected `test %r,%r; je` after the fallback branch "
+                f"in {short_symbol(fn.name)}"
+            )
+        _jcc_end, target_idx = parsed
+
+        new_bytes += bytes.fromhex("48 85 db")  # test %rbx,%rbx (settings preset?)
+        je_off = len(new_bytes)
+        # target_idx and i are blob offsets (not VAs).
+        new_bytes += self._encode_jcc_near(target_idx - (i + je_off))
+        new_bytes += bytes.fromhex("31 c9 31 ff c9 c3")
+        if i < target_idx < i + len(new_bytes):
+            raise BinaryError(
+                f"settings-window: replacement would overwrite the upstream fallback "
+                f"in {short_symbol(fn.name)}"
             )
         if i + len(new_bytes) > len(blob):
             raise BinaryError(f"settings-window: replacement exceeds function bounds in {short_symbol(fn.name)}")
@@ -1051,79 +697,14 @@ class Unlocker:
             end = min(len(self.data), start + 0x4000)
         return start, end
 
-    def inspect_patch(self, p: Patch) -> Tuple[str, int, int, bytes]:
+    def inspect_patch(self, p: Patch) -> InspectResult:
         """Return (state, file_offset, va, resolved_new_bytes) with state in {'patched', 'clean'}."""
-        fn = self._patch_fn(p)
+        fn = self.symbols.find(p.symbol)
         start, end = self.func_bytes(fn)
-        blob = bytes(self.data[start:end])
-
-        if p.key == "settings-window":
-            return self._inspect_settings_window(fn, start, blob)
-
-        if p.key == "model-gate":
-            return self._inspect_model_gate(fn, start, blob)
-
-        if p.key == "acp-override":
-            cw_idx = self._find_unique_call(fn, blob, "backend.(*ServerBackend).ContextWindow", "acp-override")
-            site_idx = cw_idx + 5
-            site_va = fn.va + site_idx
-            _mg_state, _mg_off, mg_va, _mg_new = self._inspect_model_gate(fn, start, blob)
-            exit_stub_va = mg_va + 4
-            core = self._build_acp_core(site_va, exit_stub_va)
-
-            if site_idx + 19 <= len(blob) and blob[site_idx:site_idx + 19] == core:
-                pad = 0
-                while pad <= 8 and site_idx + 19 + pad < len(blob) and blob[site_idx + 19 + pad] == 0x90:
-                    pad += 1
-                if blob[site_idx + 19 + pad:site_idx + 19 + pad + 3] != b"\x89\x44\x24":
-                    raise BinaryError(f"acp-override: patched sequence not followed by mov %eax, disp(%rsp)")
-                return "patched", start + site_idx, site_va, core + b"\x90" * pad
-
-            mtl_fn = self.symbols.find("backend.ContextWindow.MaxTokenLimit")
-            expected_call = b"\xe8" + struct.pack("<i", mtl_fn.va - (site_va + 5))
-            if blob[site_idx:site_idx + 5] != expected_call:
-                raise BinaryError(
-                    f"acp-override: expected call MaxTokenLimit after ContextWindow "
-                    f"(got {blob[site_idx:site_idx + 5].hex()}, want {expected_call.hex()})"
-                )
-            if blob[site_idx + 5:site_idx + 8] != b"\x85\xc0\x75":
-                raise BinaryError(f"acp-override: expected `test %eax,%eax; jne` after MaxTokenLimit")
-            skip_len = blob[site_idx + 8]
-            stub_len = self._validate_exit_stub(blob, site_idx + 9, "acp-override")
-            if skip_len != stub_len:
-                raise BinaryError(f"acp-override: jne displacement {skip_len:#x} != exit stub length {stub_len:#x}")
-            slot_len = 9 + skip_len
-            if slot_len < len(core):
-                raise BinaryError(f"acp-override: slot too small ({slot_len}B < {len(core)}B)")
-            if blob[site_idx + slot_len:site_idx + slot_len + 3] != b"\x89\x44\x24":
-                raise BinaryError(f"acp-override: slot not followed by mov %eax, disp(%rsp)")
-            new_bytes = core + b"\x90" * (slot_len - len(core))
-            return "clean", start + site_idx, site_va, new_bytes
-
-        if p.new in blob:
-            idx = blob.find(p.new)
-            return "patched", start + idx, fn.va + idx, p.new
-        hits = []
-        pos = 0
-        while True:
-            i = blob.find(p.old, pos)
-            if i < 0:
-                break
-            hits.append(i)
-            pos = i + 1
-        if not hits:
-            raise BinaryError(f"{p.key}: expected bytes not found in {p.symbol}")
-        if p.occurrence == 0 and len(hits) != 1:
-            raise BinaryError(
-                f"{p.key}: expected exactly one match of {p.old.hex()} in {p.symbol}, found {len(hits)}"
-            )
-        if p.occurrence >= len(hits):
-            raise BinaryError(f"{p.key}: occurrence {p.occurrence} not found in {p.symbol}")
-        i = hits[p.occurrence]
-        return "clean", start + i, fn.va + i, p.new
+        return p.inspect(self, p, fn, start, bytes(self.data[start:end]))
 
     def is_patched(self) -> bool:
-        for p in [x for x in PATCHES if not x.optional]:
+        for p in PATCHES:
             try:
                 state, _off, _va, _new = self.inspect_patch(p)
             except BinaryError:
@@ -1131,10 +712,6 @@ class Unlocker:
             if state != "patched":
                 return False
         return True
-
-    def locate_patch(self, p: Patch) -> Tuple[int, int]:
-        _state, off, va, _new = self.inspect_patch(p)
-        return off, va
 
     def apply(self, p: Patch) -> PatchResult:
         state, off, site_va, new_bytes = self.inspect_patch(p)
@@ -1145,6 +722,40 @@ class Unlocker:
         return PatchResult(p, "applied", site_va, off, p.description, changed)
 
 
+PATCHES: List[Patch] = [
+    Patch(
+        key="ui-selector",
+        symbol="model.SelectorModel.offersContextWindow",
+        description="Context chip: offersContextWindow() -> true",
+        inspect=Unlocker._inspect_ui_selector,
+    ),
+    Patch(
+        key="store-gate",
+        symbol="store.(*Store).AutoCompactWindow",
+        description="Context override: bypass the one-model whitelist gate",
+        inspect=Unlocker._inspect_store_gate,
+    ),
+    Patch(
+        key="settings-window",
+        symbol="store.(*Store).AutoCompactWindow",
+        description="Context override: fall back to settings.json contextWindow (ContextWindowChoice)",
+        inspect=Unlocker._inspect_settings_window,
+    ),
+    Patch(
+        key="model-gate",
+        symbol="backend.(*ServerBackend).buildCascadeConfigInternal",
+        description="Checkpoint override: drop the selected-model equality gate",
+        inspect=Unlocker._inspect_model_gate,
+    ),
+    Patch(
+        key="acp-override",
+        symbol="backend.(*ServerBackend).buildCascadeConfigInternal",
+        description="ACP fallback: read AGY_CLI_AUTO_COMPACT_OVERRIDE when ServerBackend.ContextWindow() is empty",
+        inspect=Unlocker._inspect_acp_override,
+    ),
+]
+
+
 # ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
@@ -1152,8 +763,7 @@ class Unlocker:
 
 def _header(path: Path, u: Unlocker) -> None:
     print(f"[i] binary : {path}")
-    build = f" (agy {u.build_version}, verified)" if u.is_target else ""
-    print(f"[i] sha256 : {u.sha256}{build}")
+    print(f"[i] sha256 : {u.sha256}")
     print(f"[i] arch   : x86-64 ELF64 (e_type={u.elf.e_type})")
     print(f"[i] text   : va={u.elf.section('.text').addr:#x} "
           f"off={u.elf.section('.text').offset:#x} size={u.elf.section('.text').size:#x}")
@@ -1164,23 +774,34 @@ def _header(path: Path, u: Unlocker) -> None:
 
 def cmd_locate(args: argparse.Namespace) -> int:
     path = Path(args.binary).expanduser().resolve()
-    u = Unlocker(path)
-    _header(path, u)
-    if not u.is_target:
-        if u.is_patched():
-            print("[i] build  : modified (patched by this tool)")
-        else:
-            print(f"[!] warning: SHA256 is not the verified {TARGET_VERSION} build "
-                  f"({TARGET_SHA256_PREFIX}...); patch signatures may not match")
-    print("\n[patch targets]")
+    try:
+        u = Unlocker(path)
+    except BinaryError as exc:
+        if args.json:
+            print(json.dumps({"binary": str(path), "error": str(exc)}, indent=2))
+            return 1
+        raise
+    symbols_out: Dict[str, Optional[int]] = {}
+    patches_out: Dict[str, Dict[str, str]] = {}
+    has_error = False
+    if not args.json:
+        _header(path, u)
+        print("\n[patch targets]")
     for p in PATCHES:
         try:
             state_key, off, va, _new = u.inspect_patch(p)
-            fn = u._patch_fn(p)
-            state = "already patched" if state_key == "patched" else "patchable"
-            print(f"  {p.key:16s} {state:15s} {u.patch_symbol(p)} +0x{va - fn.va:x} (va {va:#x}, off {off:#x})")
+            fn = u.symbols.find(p.symbol)
+            symbols_out[p.key] = fn.va
+            patches_out[p.key] = {"status": state_key}
+            if not args.json:
+                state = "already patched" if state_key == "patched" else "patchable"
+                print(f"  {p.key:16s} {state:15s} {p.symbol} +0x{va - fn.va:x} (va {va:#x}, off {off:#x})")
         except BinaryError as exc:
-            print(f"  {p.key:16s} NOT FOUND      {exc}")
+            has_error = True
+            symbols_out[p.key] = None
+            patches_out[p.key] = {"status": "error", "error": str(exc)}
+            if not args.json:
+                print(f"  {p.key:16s} NOT FOUND      {exc}")
     if args.json:
         out = {
             "binary": str(path),
@@ -1191,9 +812,11 @@ def cmd_locate(args: argparse.Namespace) -> int:
                 "nfunc": u.symbols.nfunc,
                 "text_base": u.symbols.text_base,
             },
-            "symbols": {p.key: u._patch_fn(p).va for p in PATCHES},
+            "symbols": symbols_out,
+            "patches": patches_out,
         }
         print(json.dumps(out, indent=2))
+        return 1 if has_error else 0
     return 0
 
 
@@ -1204,50 +827,25 @@ def cmd_patch(args: argparse.Namespace) -> int:
         return 2
     u = Unlocker(src)
     _header(src, u)
-    if not (u.is_target or u.is_patched()) and not args.allow_unknown:
-        print(f"error: SHA256 {u.sha256} is not the verified {TARGET_VERSION} build "
-              f"({TARGET_SHA256_PREFIX}...); use --allow-unknown to override", file=sys.stderr)
-        return 2
-
-    selected = [p for p in PATCHES if not p.optional]
-    if args.with_default_clamp:
-        selected = [p for p in PATCHES]
-    if args.patches:
-        wanted = {x.strip() for x in args.patches.split(",") if x.strip()}
-        unknown = wanted - {p.key for p in PATCHES}
-        if unknown:
-            print(f"error: unknown patch(es): {sorted(unknown)}", file=sys.stderr)
-            return 2
-        selected = [p for p in PATCHES if p.key in wanted]
-
-    prior_patched_keys: List[str] = []
-    for p in PATCHES:
-        try:
-            if u.inspect_patch(p)[0] == "patched":
-                prior_patched_keys.append(p.key)
-        except BinaryError:
-            pass
 
     results: List[PatchResult] = []
     print("\n[applying]")
-    for p in selected:
+    for p in PATCHES:
         try:
             r = u.apply(p)
         except BinaryError as exc:
             print(f"  [!] {p.key}: {patch_error_text(p, exc)}", file=sys.stderr)
-            if p.optional:
-                continue
             print(f"[-] patch failed {src}; binary not modified", file=sys.stderr)
             return 3
         results.append(r)
         print(f"  {'[*]' if r.status == 'applied' else '[=]'} {p.key:16s} {r.detail}")
 
     applied = [r for r in results if r.status == "applied"]
+    had_patches = any(r.status == "already" for r in results)
     written_bytes = sum(r.changed_bytes for r in applied)
 
-    changed = bool(applied)
-    if not changed:
-        print(f"\n[=] unchanged {src} ({len(selected)} already present, nothing written)")
+    if not applied:
+        print(f"\n[=] unchanged {src} ({len(PATCHES)} already present, nothing written)")
         return 0
     if args.dry_run:
         print(f"\n[+] dry run ok {src} ({len(applied)} would be applied, {written_bytes} bytes); no file written")
@@ -1260,75 +858,29 @@ def cmd_patch(args: argparse.Namespace) -> int:
     else:
         dst = src.with_name(src.name + ".patched")
     overwrites_source = dst == src or (dst.exists() and src.exists() and os.path.samefile(dst, src))
-    if overwrites_source and not args.yes:
-        print("error: output resolves to the source binary; pass --in-place --yes (and --allow-system "
-              "for a system path) to overwrite it", file=sys.stderr)
-        return 2
-    if overwrites_source and str(src) in ("/usr/bin/agy", "/usr/local/bin/agy") and not args.allow_system:
-        print("error: refusing to overwrite a system binary; pass --allow-system or use install mode", file=sys.stderr)
+    if overwrites_source and not args.in_place:
+        print("error: output resolves to the source binary; pass --in-place to overwrite it", file=sys.stderr)
         return 2
     if overwrites_source:
-        if _backup_matches_clean_source(src, u.sha256, prior_patched_keys):
-            backup = src.with_name(src.name + ".agy-unlock-backup")
-            print(f"[i] keeping existing clean backup: {backup}")
-        else:
-            _ensure_backup(src, u.sha256)
+        _ensure_backup(src, u.sha256, had_patches=had_patches)
     _atomic_write(dst, bytes(u.data), src.stat().st_mode)
     print(f"[i] sha256 : {u.sha256} -> {hashlib.sha256(u.data).hexdigest()}")
     print(f"[+] patched {dst} ({len(applied)} applied, {written_bytes} bytes)")
     return 0
 
 
-def _backup_matches_clean_source(src: Path, source_sha: str, already_keys: List[str]) -> bool:
-    """Return True if existing .agy-unlock-backup is provably the clean original of src.
-
-    When upgrading agy-context-unlock itself (e.g. adding a new patch onto an
-    already-patched binary), overwriting/rotating .agy-unlock-backup with the
-    partially patched binary would lose the clean unpatched backup.  Verify
-    cryptographically by re-applying the already-present patches onto the backup
-    in memory and checking that the result matches ``source_sha``.
-    """
-    if not already_keys:
-        return False
-    backup = src.with_name(src.name + ".agy-unlock-backup")
-    if not backup.exists():
-        return False
-    try:
-        if backup.stat().st_size != src.stat().st_size:
-            return False
-        bu = Unlocker(backup)
-        by_key = {p.key: p for p in PATCHES}
-        for key in already_keys:
-            r = bu.apply(by_key[key])
-            if r.status != "applied":
-                return False
-        return hashlib.sha256(bu.data).hexdigest() == source_sha
-    except (BinaryError, OSError):
-        return False
-
-
-
-def _ensure_backup(src: Path, source_sha: str) -> Path:
-    """Keep one backup of the *current* source binary.
-
-    A package upgrade replaces /usr/bin/agy but leaves the old
-    ``.agy-unlock-backup`` in place.  Blindly reusing that stale file would make
-    ``restore`` downgrade the CLI to a previous version, so rotate a mismatching
-    backup to ``<backup>.<old-sha8>`` before copying the current binary.
-    """
+def _ensure_backup(src: Path, source_sha: str, had_patches: bool = False) -> Path:
+    """Maintain a single ``<binary>.agy-unlock-backup`` copy alongside ``src``."""
     backup = src.with_name(src.name + ".agy-unlock-backup")
     if backup.exists():
-        old_sha = hashlib.sha256(backup.read_bytes()).hexdigest()
-        if old_sha != source_sha:
-            rotated = backup.with_name(f"{backup.name}.{old_sha[:8]}")
-            if rotated.exists():
-                backup.unlink()
-            else:
-                os.replace(backup, rotated)
-            print(f"[i] rotated stale backup: {rotated}")
-    if not backup.exists():
-        shutil.copy2(src, backup)
-        print(f"[i] backup: {backup}")
+        if had_patches:
+            print(f"[i] keeping existing backup: {backup}")
+            return backup
+        if hashlib.sha256(backup.read_bytes()).hexdigest() == source_sha:
+            return backup
+    _atomic_write(backup, src.read_bytes(), src.stat().st_mode)
+    label = "backup (current partially patched binary)" if had_patches else "backup"
+    print(f"[i] {label}: {backup}")
     return backup
 
 
@@ -1347,36 +899,12 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
             os.unlink(tmp)
 
 
-def _verify_patched(data: bytes) -> Tuple[bool, List[str]]:
-    u = object.__new__(Unlocker)
-    u.path = Path("<memory>")
-    u.data = bytearray(data)
-    u.sha256 = hashlib.sha256(data).hexdigest()
-    u.build_version = identify_build(u.sha256)
-    u.is_target = u.build_version is not None
-    u.elf = ELFFile(data)
-    u.symbols = GoSymbols(u.elf)
-    u.text_sec = u.elf.section(".text")
-    problems = []
-    for p in PATCHES:
-        if p.optional:
-            continue
-        try:
-            state, _off, _va, _new = u.inspect_patch(p)
-        except BinaryError as exc:
-            problems.append(f"{p.key}: {exc}")
-            continue
-        if state != "patched":
-            problems.append(f"{p.key}: patched bytes absent")
-    return not problems, problems
-
-
 def cmd_verify(args: argparse.Namespace) -> int:
     path = Path(args.binary).expanduser().resolve()
     u = Unlocker(path)
     print(f"[i] {path}\n[i] sha256 {u.sha256}")
     print(f"[i] go text_base={u.symbols.text_base:#x} nfunc={u.symbols.nfunc}")
-    required = [p for p in PATCHES if not p.optional]
+    total = len(PATCHES)
     patched = 0
     for p in PATCHES:
         try:
@@ -1386,16 +914,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         except BinaryError:
             applied = False
             status = "UNKNOWN"
-        print(f"  {p.key:16s} {status:8s} {u.patch_symbol(p)}")
-        if applied and not p.optional:
+        print(f"  {p.key:16s} {status:8s} {p.symbol}")
+        if applied:
             patched += 1
-    if patched == len(required):
-        print(f"[+] verified: {patched}/{len(required)} patched")
+    if patched == total:
+        print(f"[+] verified: {patched}/{total} patched")
         return 0
     if patched == 0:
-        print(f"[=] not patched: 0/{len(required)} present (run patch)")
+        print(f"[=] not patched: 0/{total} present (run patch)")
     else:
-        print(f"[!] partial: {patched}/{len(required)} patched (restore, then re-patch)")
+        print(f"[!] partial: {patched}/{total} patched (restore, then re-patch)")
     return 1
 
 
@@ -1408,56 +936,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
     _atomic_write(path, backup.read_bytes(), backup.stat().st_mode)
     print(f"[*] restored {path} from {backup}")
     return 0
-
-
-def cmd_self_test(args: argparse.Namespace) -> int:
-    path = Path(args.binary).expanduser().resolve()
-    data = path.read_bytes()
-    elf = ELFFile(data)
-    syms = GoSymbols(elf)
-    checks = []
-
-    sha = hashlib.sha256(data).hexdigest()
-    anchors = ANCHORS_BY_BUILD.get(sha[:16])
-    if anchors is None:
-        checks.append(
-            ("anchor table", True, f"no table for build {sha[:16]} (structural checks only)")
-        )
-    else:
-        for name, want in anchors.items():
-            try:
-                got = syms.find(name).va
-            except BinaryError:
-                checks.append((f"symbol {name}", False, "symbol missing"))
-                continue
-            checks.append((f"symbol {name}", got == want, f"{got:#x} (want {want:#x})"))
-
-    u = Unlocker(path)
-    before = bytes(u.data)
-    required = [p for p in PATCHES if not p.optional]
-
-    # Count the bytes that each patch would actually change.  We cannot zip
-    # p.old/p.new: settings-window matches 14 bytes but writes 15 (the trailing
-    # "ret" replaces the byte after the old signature), and acp-override
-    # resolves dynamic call/jump displacements over 22 bytes.
-    base = bytearray(before)
-    expected = 0
-    for p in required:
-        _state, off, _site_va, new_bytes = u.inspect_patch(p)
-        expected += sum(1 for i, b in enumerate(new_bytes) if base[off + i] != b)
-
-    for p in required:
-        u.apply(p)
-    after = bytes(u.data)
-    diff = [i for i in range(len(before)) if before[i] != after[i]]
-    checks.append(("patched byte count", len(diff) == expected, f"{len(diff)} bytes (want {expected})"))
-
-    ok = True
-    for name, passed, detail in checks:
-        print(f"  [{'OK' if passed else 'FAIL'}] {name}: {detail}")
-        ok = ok and passed
-    print("[+] self-test passed" if ok else "[-] self-test failed")
-    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -1473,7 +951,7 @@ Target = {package}
 [Action]
 Description = Patching /usr/bin/agy to unlock context window limit (settings.json & override)...
 When = PostTransaction
-Exec = /usr/bin/python3 {script_path} patch --binary {binary_path} --in-place --yes --allow-system --allow-unknown
+Exec = /usr/bin/python3 {script_path} patch --binary {binary_path} --in-place
 """
 
 
@@ -1494,191 +972,10 @@ def cmd_pacman_hook(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
-# install (optional standalone copy + launcher)
-# ---------------------------------------------------------------------------
-
-LAUNCHER = r'''#!/usr/bin/env python3
-"""agy-unlock launcher: run agy with an optional context window override."""
-import json, os, sys
-from pathlib import Path
-
-BIN = Path(os.environ.get("AGY_UNLOCK_BINARY", __BIN__))
-WINDOW = os.environ.get("AGY_UNLOCK_WINDOW", "__WINDOW__")
-STATE = Path(__file__).resolve().parent.parent / "share" / "agy-context-unlock" / "state.json"
-CONFIG = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
-MAX_WINDOW = 1_000_000
-
-
-def load_json(path, default):
-    try:
-        return json.loads(Path(path).read_text())
-    except Exception:
-        return default
-
-
-def load_settings(value):
-    try:
-        if value.lstrip().startswith("{"):
-            return json.loads(value)
-        return load_json(value, {})
-    except Exception:
-        return {}
-
-
-def parse_args(argv):
-    """Return (model, provider). Never treats post-'--' text as a flag."""
-    model = None
-    settings = {}
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--":
-            break
-        if a == "--model" and i + 1 < len(argv):
-            model = argv[i + 1]; i += 2; continue
-        if a.startswith("--model="):
-            model = a.split("=", 1)[1]; i += 1; continue
-        if a == "--settings" and i + 1 < len(argv):
-            settings = load_settings(argv[i + 1]); i += 2; continue
-        if a.startswith("--settings="):
-            settings = load_settings(a.split("=", 1)[1]); i += 1; continue
-        i += 1
-    if model is None:
-        model = settings.get("model")
-    return model, settings.get("modelProvider")
-
-
-def is_native_gemini(model, provider):
-    if not model or "/" in model:
-        return False
-    if provider and provider not in ("google", "Google", "MODEL_PROVIDER_GOOGLE"):
-        return False
-    return str(model).lower().startswith(("gemini", "google gemini"))
-
-
-def main():
-    st = load_json(STATE, {})
-    if not BIN.exists():
-        sys.exit(f"agy-unlock: binary missing: {BIN}")
-    try:
-        window = int(WINDOW)
-        if not 0 < window <= MAX_WINDOW:
-            raise ValueError
-    except Exception:
-        sys.exit(f"agy-unlock: invalid window {WINDOW!r} (want 1..{MAX_WINDOW})")
-
-    cfg = load_json(CONFIG, {})
-    model, provider = parse_args(sys.argv[1:])
-    if model is None:
-        model = cfg.get("model")
-    if provider is None:
-        provider = cfg.get("modelProvider")
-
-    env = dict(os.environ)
-    native = is_native_gemini(model, provider)
-    scope = st.get("scope", "native-gemini")
-    if (scope == "all") or (scope == "native-gemini" and native):
-        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(window)
-    elif os.environ.get("AGY_UNLOCK_KEEP_ENV") != "1":
-        env.pop("AGY_CLI_AUTO_COMPACT_OVERRIDE", None)
-
-    if os.environ.get("AGY_UNLOCK_VERBOSE"):
-        print(f"agy-unlock: model={model!r} provider={provider!r} native={native} "
-              f"scope={scope} override={env.get('AGY_CLI_AUTO_COMPACT_OVERRIDE', '<unset>')}",
-              file=sys.stderr)
-    os.execve(str(BIN), [str(BIN), *sys.argv[1:]], env)
-
-
-if __name__ == "__main__":
-    main()'''
-
-
-def cmd_install(args: argparse.Namespace) -> int:
-    src = Path(args.binary).expanduser().resolve()
-    u = Unlocker(src)
-    if not (u.is_target or u.is_patched()) and not args.allow_unknown:
-        print(f"error: SHA256 {u.sha256} is not the verified {TARGET_VERSION} build "
-              f"({TARGET_SHA256_PREFIX}...); use --allow-unknown to override", file=sys.stderr)
-        return 2
-    if not 0 < args.window <= MAX_WINDOW:
-        print(f"error: --window must be in 1..{MAX_WINDOW}", file=sys.stderr)
-        return 2
-    root = Path(args.prefix).expanduser().resolve()
-    share = root / "share" / "agy-context-unlock"
-    bindir = root / "bin"
-    share.mkdir(parents=True, exist_ok=True)
-    bindir.mkdir(parents=True, exist_ok=True)
-
-    installed = share / "agy"
-    if args.patch:
-        for p in [q for q in PATCHES if not q.optional]:
-            u.apply(p)
-        data = bytes(u.data)
-        applied = [p.key for p in PATCHES if not p.optional]
-        _atomic_write(installed, data, src.stat().st_mode)
-        bin_path = str(installed)
-        note = " (patched, locked read-only to stop the auto-updater)"
-    else:
-        applied = []
-        bin_path = str(src)
-        note = " (launcher only; uses the read-only system binary, so the auto-updater skips it)"
-
-    state = {
-        "project_version": PROJECT_VERSION,
-        "source_binary": str(src),
-        "source_sha256": u.sha256,
-        "binary": bin_path,
-        "patched": bool(applied),
-        "patches": applied,
-        "scope": args.scope,
-        "window": args.window,
-    }
-    if not os.access(share, os.W_OK):
-        print(f"error: {share} is not writable; chmod u+w it before reinstalling", file=sys.stderr)
-        return 2
-    _atomic_write(share / "state.json", (json.dumps(state, indent=2) + "\n").encode(), 0o644)
-    launcher = bindir / "agy-unlock"
-    _atomic_write(
-        launcher,
-        LAUNCHER.replace("__WINDOW__", str(args.window)).replace("__BIN__", json.dumps(bin_path)).encode(),
-        0o755,
-    )
-
-    if args.patch:
-        installed.chmod(0o555)
-        share.chmod(0o555)
-    else:
-        if installed.exists():
-            try:
-                installed.unlink()
-            except OSError as exc:
-                print(f"error: cannot remove old patched copy {installed}: {exc}; "
-                      f"chmod u+w {share} and retry", file=sys.stderr)
-                return 2
-
-    print(f"[*] installed binary        : {bin_path}{note}")
-    print(f"[*] installed launcher      : {launcher}")
-    print(f"[*] window                  : {args.window:,} tokens (scope={args.scope})")
-    if args.patch:
-        print(f"[i] {share} is read-only; 'chmod u+w {share}' before reinstalling/updating")
-    if args.shadow:
-        shadow = bindir / "agy"
-        if shadow.exists() or shadow.is_symlink():
-            print(f"[!] {shadow} already exists; not overwriting", file=sys.stderr)
-        else:
-            import shlex
-            shadow.write_text("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(str(launcher)))
-            shadow.chmod(0o755)
-            print(f"[*] shadow launcher         : {shadow} (takes precedence only if {bindir} is before /usr/bin in PATH)")
-    print("\nRun: agy-unlock            # or: agy-unlock -p 'hello'")
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="agy-context-unlock",
-        description="Unlock >256K context window in antigravity-cli (agy 1.5.7 Linux x86-64).",
+        description="Unlock >256K context window in antigravity-cli (agy 1.5.19+ Linux x86-64).",
     )
     ap.add_argument("--version", action="version", version=f"%(prog)s {PROJECT_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1694,13 +991,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("patch", help="write a patched copy (or patch in-place)")
     common(p)
     p.add_argument("--out", help="output path (default: BINARY.patched)")
-    p.add_argument("--in-place", action="store_true", help="overwrite BINARY (creates a .agy-unlock-backup)")
-    p.add_argument("--yes", action="store_true", help="confirm --in-place")
-    p.add_argument("--allow-system", action="store_true", help="allow --in-place on /usr/bin/agy")
+    p.add_argument("--in-place", action="store_true", help="overwrite BINARY (maintains a .agy-unlock-backup)")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--patches", help="comma-separated subset: ui-selector,store-gate,settings-window,model-gate,acp-override,default-clamp")
-    p.add_argument("--with-default-clamp", action="store_true", help="also raise the local 256000 fallback cap to 1048576")
-    p.add_argument("--allow-unknown", action="store_true", help="allow a binary whose SHA256 is not the verified 1.5.7 build")
     p.set_defaults(func=cmd_patch)
 
     p = sub.add_parser("verify", help="verify required patches in a binary")
@@ -1712,26 +1004,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup")
     p.set_defaults(func=cmd_restore)
 
-    p = sub.add_parser("self-test", help="offline parser/patch self-test")
-    common(p)
-    p.set_defaults(func=cmd_self_test)
-
     p = sub.add_parser("pacman-hook", help="print or write an Arch/EndeavourOS Pacman PostTransaction hook")
     common(p)
     p.add_argument("--package", default="antigravity-cli", help="Pacman package name (default: antigravity-cli)")
     p.add_argument("--script-path", help="path to agy_context_unlock.py in the hook (default: this script's path)")
     p.add_argument("--write", help="write hook to file (e.g. /etc/pacman.d/hooks/99-agy-context-unlock.hook)")
     p.set_defaults(func=cmd_pacman_hook)
-
-    p = sub.add_parser("install", help="install a standalone patched copy and the agy-unlock launcher")
-    common(p)
-    p.add_argument("--prefix", default=str(Path.home() / ".local"), help="install prefix (default: ~/.local)")
-    p.add_argument("--window", type=int, default=DEFAULT_WINDOW, help="token window for launcher override (default: 900000)")
-    p.add_argument("--scope", default="native-gemini", choices=["native-gemini", "all"], help="who gets the launcher env override")
-    p.add_argument("--shadow", action="store_true", help="also create PREFIX/bin/agy wrapper")
-    p.add_argument("--patch", action="store_true", help="also apply the binary patches to the installed copy")
-    p.add_argument("--allow-unknown", action="store_true", help="allow a binary whose SHA256 is not the verified 1.5.7 build")
-    p.set_defaults(func=cmd_install)
     return ap
 
 

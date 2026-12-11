@@ -2,54 +2,48 @@
 """Offline tests for the ELF/pclntab parser and the five core patch sites.
 
 Run:  python3 -m unittest discover -s tests -v
-They are skipped automatically when /usr/bin/agy is absent or is not one of the
-locally verified x86-64 builds (see ``unlock.KNOWN_BUILDS``).
+They are skipped automatically when no structurally clean 1.5.19+ x86-64 agy
+binary is present at /usr/bin/agy.agy-unlock-backup or /usr/bin/agy.
 """
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
+import io
+import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import agy_context_unlock as unlock  # noqa: E402
 
-def _pick_clean_target() -> tuple[Path, str]:
-    """First *unpatched* binary we ship an anchor table for.
-
-    ``/usr/bin/agy`` is patched on most installed systems (its SHA no longer
-    matches KNOWN_BUILDS), so fall back to the rotated ``.agy-unlock-backup*``
-    copies before giving up.
-    """
-    candidates = [Path("/usr/bin/agy")]
-    candidates += sorted(Path("/usr/bin").glob("agy.agy-unlock-backup*"))
-    for candidate in candidates:
+def _pick_clean_target() -> Path | None:
+    """First structurally clean 1.5.19+ local agy binary, scanned once."""
+    for candidate in (Path("/usr/bin/agy.agy-unlock-backup"), Path("/usr/bin/agy")):
         if not candidate.is_file():
             continue
         try:
-            sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
-        except OSError:
+            u = unlock.Unlocker(candidate)
+            if all(u.inspect_patch(p)[0] == "clean" for p in unlock.PATCHES):
+                return candidate
+        except (OSError, unlock.BinaryError):
             continue
-        if unlock.identify_build(sha):
-            return candidate, sha
-    return Path("/usr/bin/agy"), ""
+    return None
 
 
-BIN, SHA256 = _pick_clean_target()
-BUILD = unlock.identify_build(SHA256) if SHA256 else None
-IS_TARGET = BUILD is not None
+CLEAN_BIN = _pick_clean_target()
 
 
-@unittest.skipUnless(IS_TARGET, "no locally verified, unpatched agy build present")
+@unittest.skipUnless(CLEAN_BIN is not None, "no clean 1.5.19+ agy build present")
 class TestTargetBinary(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.elf = unlock.ELFFile(BIN.read_bytes())
+        cls.elf = unlock.ELFFile(CLEAN_BIN.read_bytes())
         cls.syms = unlock.GoSymbols(cls.elf)
 
     def test_elf_shape(self):
@@ -66,128 +60,89 @@ class TestTargetBinary(unittest.TestCase):
         self.assertGreater(self.syms.nfunc, 100_000)
         self.assertEqual(len({f.va for f in self.syms.funcs.values()}), len(self.syms.funcs))
 
-    def test_anchor_symbols(self):
-        anchors = unlock.ANCHORS_BY_BUILD[SHA256[:16]]
-        self.assertTrue(anchors, "anchor table must not be empty")
-        for name, va in anchors.items():
-            with self.subTest(name=name):
-                self.assertEqual(self.syms.find(name).va, va)
-
     def test_patch_bytes_are_exact_and_unique(self):
-        u = unlock.Unlocker(BIN)
+        u = unlock.Unlocker(CLEAN_BIN)
         before = bytes(u.data)
-        required = [x for x in unlock.PATCHES if not x.optional]
-        for p in required:
+        expected = set()
+        for p in unlock.PATCHES:
             state, off, va, new = u.inspect_patch(p)
             self.assertEqual(state, "clean", p.key)
-            fn = u._patch_fn(p)
+            fn = u.symbols.find(p.symbol)
             self.assertTrue(fn.va <= va < fn.end, p.key)
             self.assertNotEqual(before[off:off + len(new)], new, p.key)
-        for p in required:
-            self.assertEqual(u.apply(p).status, "applied", p.key)
-        self.assertTrue(u.is_patched())
-
-    def test_patch_changes_only_expected_bytes(self):
-        u = unlock.Unlocker(BIN)
-        before = bytes(u.data)
-        required = [x for x in unlock.PATCHES if not x.optional]
-        expected = set()
-        for p in required:
-            _state, off, _va, new = u.inspect_patch(p)
             for i, byte in enumerate(new):
                 if before[off + i] != byte:
                     expected.add(off + i)
-        for p in required:
-            u.apply(p)
+        for p in unlock.PATCHES:
+            self.assertEqual(u.apply(p).status, "applied", p.key)
+        self.assertTrue(u.is_patched())
         after = bytes(u.data)
         diff = {i for i in range(len(before)) if before[i] != after[i]}
         self.assertEqual(diff, expected)
-        # Sanity bound: the five patches rewrite 39-64 bytes depending on how
-        # many immediate bytes happen to differ (42 on 1.5.7-1.5.18, 49 on 1.5.19).
         self.assertGreaterEqual(len(diff), 39)
         self.assertLessEqual(len(diff), 64)
 
     def test_cli_locate_json(self):
         r = subprocess.run(
-            [sys.executable, str(ROOT / "agy_context_unlock.py"), "locate", "--binary", str(BIN), "--json"],
+            [sys.executable, str(ROOT / "agy_context_unlock.py"), "locate", "--binary", str(CLEAN_BIN), "--json"],
             capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"{self.syms.text_base:#x}", r.stdout)
-        self.assertIn("pclntab", r.stdout)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["go"]["text_base"], self.syms.text_base)
+        self.assertEqual(set(payload["symbols"]), {p.key for p in unlock.PATCHES})
+        self.assertTrue(all(payload["patches"][p.key]["status"] == "clean" for p in unlock.PATCHES))
 
-    def test_verify_clean_binary_fails(self):
-        r = subprocess.run(
-            [sys.executable, str(ROOT / "agy_context_unlock.py"), "verify", "--binary", str(BIN)],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("clean", r.stdout)
+    def test_locate_json_reports_missing_symbol(self):
+        orig_find = unlock.GoSymbols.find
+        missing = "model.SelectorModel.offersContextWindow"
 
+        def fake_find(syms, suffix):
+            if suffix == missing:
+                raise unlock.BinaryError(f"symbol not found: {suffix}")
+            return orig_find(syms, suffix)
 
-def _clean_known_builds() -> list:
-    """Clean binaries on this machine whose SHA is in KNOWN_BUILDS."""
-    found = []
-    for candidate in [Path("/usr/bin/agy")] + sorted(Path("/usr/bin").glob("agy.agy-unlock-backup*")):
-        if not candidate.is_file():
-            continue
-        try:
-            sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
-        except OSError:
-            continue
-        if unlock.identify_build(sha):
-            found.append(candidate)
-    return found
+        buf = io.StringIO()
+        with mock.patch.object(unlock.GoSymbols, "find", fake_find), contextlib.redirect_stdout(buf):
+            rc = unlock.main(["locate", "--binary", str(CLEAN_BIN), "--json"])
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertIsNone(payload["symbols"]["ui-selector"])
+        self.assertEqual(payload["patches"]["ui-selector"]["status"], "error")
+        self.assertIn(missing, payload["patches"]["ui-selector"]["error"])
+        self.assertEqual(payload["patches"]["store-gate"]["status"], "clean")
 
 
-@unittest.skipUnless(_clean_known_builds(), "no clean known agy build present")
+@unittest.skipUnless(CLEAN_BIN is not None, "no clean 1.5.19+ agy build present")
 class TestFallbackTargetPreserved(unittest.TestCase):
-    """The settings-window fallback must land exactly where upstream jumped.
-
-    Guards against offset arithmetic regressions (blob offset vs virtual
-    address) that would send the branch to a random address.
-    """
+    """The settings-window fallback must land exactly where upstream jumped."""
 
     def test_emitted_jump_reaches_upstream_fallback(self):
         patch = next(p for p in unlock.PATCHES if p.key == "settings-window")
-        checked = 0
-        for path in _clean_known_builds():
-            u = unlock.Unlocker(path)
-            state, off, _va, new = u.inspect_patch(patch)
-            self.assertEqual(state, "clean", f"{path}: {state}")
-            fn = u._patch_fn(patch)
-            start, _end = u.func_bytes(fn)
-            blob = bytes(u.data[start:start + (fn.end - fn.va)])
-            site = off - start
-            layout = next(
-                (lay for lay in unlock.SETTINGS_WINDOW_LAYOUTS
-                 if unlock.match_pattern(blob[site:site + len(lay.pattern)], lay.pattern) == [0]),
-                None,
-            )
-            self.assertIsNotNone(layout, f"{path}: no layout matched at +{site:#x}")
-            if not layout.fallback:
-                continue
-            original = u._parse_test_then_jcc(blob, site + len(layout.pattern))
-            self.assertIsNotNone(original, f"{path}: upstream test/je not parseable")
-            _orig_end, orig_target = original
-            je_start = layout.mov_len + 5 + 3  # mov + call + test
-            emitted = u._parse_jcc(new, je_start)
-            self.assertIsNotNone(emitted, f"{path}: emitted je not parseable")
-            _je_len, target_in_new = emitted
-            self.assertEqual(site + target_in_new, orig_target,
-                             f"{path}: emitted je must reach the upstream fallback")
-            self.assertLess(site + len(new), orig_target, f"{path}: replacement overlaps fallback")
-            checked += 1
-        self.assertGreater(checked, 0, "no fallback-layout build exercised")
+        u = unlock.Unlocker(CLEAN_BIN)
+        state, off, _va, new = u.inspect_patch(patch)
+        self.assertEqual(state, "clean", f"{CLEAN_BIN}: {state}")
+        fn = u.symbols.find(patch.symbol)
+        start, _end = u.func_bytes(fn)
+        blob = bytes(u.data[start:start + (fn.end - fn.va)])
+        site = off - start
+        pattern = unlock.SETTINGS_WINDOW_PATTERN
+        self.assertEqual(unlock.match_pattern(blob[site:site + len(pattern)], pattern), [0])
+        original = u._parse_test_then_jcc(blob, site + len(pattern))
+        self.assertIsNotNone(original, f"{CLEAN_BIN}: upstream test/je not parseable")
+        _orig_end, orig_target = original
+        je_start = unlock.SETTINGS_WINDOW_MOV_LEN + 5 + 3  # mov + call + test
+        emitted = u._parse_jcc(new, je_start)
+        self.assertIsNotNone(emitted, f"{CLEAN_BIN}: emitted je not parseable")
+        _je_len, target_in_new = emitted
+        self.assertEqual(site + target_in_new, orig_target)
+        self.assertLess(site + len(new), orig_target)
 
 
 class TestParserUnits(unittest.TestCase):
-    def test_varint_rejects_truncated(self):
+    def test_elf_rejects_non_elf_input(self):
         with self.assertRaises(Exception):
             unlock.ELFFile(b"not an elf")
-
-    def test_go_magic_constants(self):
-        self.assertIn(0xFFFFFFF1, unlock.GO_MAGICS)
 
     def test_exit_stub_tolerates_nop_padding(self):
         # 1.5.19 inserts a nop between `mov disp(%rsp),%rcx` and the `jmp`.
@@ -214,19 +169,6 @@ class TestParserUnits(unittest.TestCase):
         for rel, want in cases.items():
             with self.subTest(rel=rel):
                 self.assertEqual(unlock.Unlocker._encode_jcc_near(rel), want)
-
-    def test_settings_window_layouts_are_disjoint(self):
-        """Every known fallback-branch shape must match exactly one layout."""
-        samples = {
-            "1.5.1-1.5.5": bytes.fromhex("48 8b 8c 24 08 01 00 00 48 8b 89 b8 00 00 00"),
-            "1.5.7-1.5.13": bytes.fromhex("48 8b 8c 24 08 01 00 00 48 8b 49 58"),
-            "1.5.14-1.5.18": bytes.fromhex("48 8b 54 24 70 48 8b 52 58"),
-            "1.5.19+": bytes.fromhex("48 8b 54 24 78 48 8b 72 58"),
-        }
-        for expected, sample in samples.items():
-            hits = [lay.label for lay in unlock.SETTINGS_WINDOW_LAYOUTS
-                    if unlock.match_pattern(sample, lay.pattern)]
-            self.assertEqual(hits, [expected], sample.hex())
 
 
 if __name__ == "__main__":

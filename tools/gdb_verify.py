@@ -9,7 +9,7 @@ before the config function returns -- BEFORE any generation request is sent
 The five breakpoint offsets are derived symbolically from the acp-override and
 model-gate sites inside buildCascadeConfigInternal, so the tool does not embed
 absolute build addresses and keeps working across minor agy releases
-(1.5.7..1.5.14+) even when stack-slot offsets shift.
+(1.5.19+) even when stack-slot offsets shift.
 
 Usage:
   python3 tools/gdb_verify.py --binary /usr/bin/agy
@@ -115,11 +115,11 @@ def main() -> int:
         return 2
 
     # Locate the acp-override and model-gate sites symbolically so the
-    # breakpoints work across 1.5.7..1.5.14+ regardless of stack-slot shifts.
+    # breakpoints work across 1.5.19+ regardless of stack-slot shifts.
     try:
         u = unlock.Unlocker(binary)
         gate = next(p for p in unlock.PATCHES if p.key == "model-gate")
-        _gate_off, gate_va = u.locate_patch(gate)
+        _gate_state, _gate_off, gate_va, _gate_new = u.inspect_patch(gate)
         acp_patch = next(p for p in unlock.PATCHES if p.key == "acp-override")
         acp_state, _acp_off, acp_va, _acp_new = u.inspect_patch(acp_patch)
         bc_fn = u.symbols.find(gate.symbol)

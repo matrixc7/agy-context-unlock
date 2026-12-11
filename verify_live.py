@@ -8,7 +8,7 @@ rows and reports the highest token count and every MAX_TOKEN_LIMIT checkpoint.
 Only numeric metadata is read; conversation text is never printed.
 
 Example (patched binary, native Gemini Flash):
-    python3 verify_live.py --binary ~/.local/share/agy-context-unlock/agy \
+    python3 verify_live.py --binary /path/to/agy.patched \
         --model "Gemini 3.8 Flash (High)" --files 6 --window 900000 \
         --proxy http://127.0.0.1:2080
 
@@ -20,13 +20,11 @@ Negative control (unpatched binary; expected to compact near 256K):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import random
 import re
 import shutil
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -143,12 +141,7 @@ def make_chunks(work: Path, count: int, bytes_each: int = 400_000) -> List[Path]
         if p.exists() and p.stat().st_size >= bytes_each * 0.9:
             paths.append(p)
             continue
-        buf, n = [], 0
-        while n < bytes_each:
-            line = " ".join(rng.choice(WORDS) for _ in range(40))
-            buf.append(line)
-            n += len(line) + 1
-        p.write_text("\n".join(buf))
+        p.write_text(filler(rng, bytes_each))
         paths.append(p)
     return paths
 
@@ -162,9 +155,21 @@ def filler(rng: random.Random, size: int) -> str:
     return "\n".join(buf)
 
 
+def _build_env(proxy: Optional[str], override: Optional[int]) -> Dict[str, str]:
+    env = dict(os.environ)
+    if proxy:
+        env["HTTPS_PROXY"] = proxy
+        env["HTTP_PROXY"] = proxy
+    if override:
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(override)
+    else:
+        env.pop("AGY_CLI_AUTO_COMPACT_OVERRIDE", None)
+    return env
+
+
 def run_stream(binary: Path, model: str, turns: int, bytes_each: int, log: Path,
                proxy: Optional[str], override: Optional[int], timeout: int,
-               work: Path) -> Optional[str]:
+               work: Path) -> Tuple[Optional[str], int]:
     import json
     rng = random.Random(31)
     msgs = []
@@ -176,14 +181,7 @@ def run_stream(binary: Path, model: str, turns: int, bytes_each: int, log: Path,
     with nd.open("w") as fh:
         for m in msgs:
             fh.write(json.dumps(m) + "\n")
-    env = dict(os.environ)
-    if proxy:
-        env["HTTPS_PROXY"] = proxy
-        env["HTTP_PROXY"] = proxy
-    if override:
-        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(override)
-    else:
-        env.pop("AGY_CLI_AUTO_COMPACT_OVERRIDE", None)
+    env = _build_env(proxy, override)
     cmd = [str(binary), "--print=", "--input-format", "stream-json",
            "--output-format", "stream-json", "--model", model,
            "--dangerously-skip-permissions", "--log-file", str(log)]
@@ -207,14 +205,7 @@ def run_agy(binary: Path, model: str, files: List[Path], log: Path,
         + "\nRead every file in full before moving on. "
         "After all files are read, reply with exactly: ALL_READ"
     )
-    env = dict(os.environ)
-    if proxy:
-        env["HTTPS_PROXY"] = proxy
-        env["HTTP_PROXY"] = proxy
-    if override:
-        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(override)
-    else:
-        env.pop("AGY_CLI_AUTO_COMPACT_OVERRIDE", None)
+    env = _build_env(proxy, override)
     cmd = [str(binary), "-p", prompt, "--model", model,
            "--dangerously-skip-permissions", "--log-file", str(log)]
     print(f"[i] running: {binary} --model {model!r} (override={override})")
@@ -289,10 +280,6 @@ def main() -> int:
         return 2
     if not 0 < args.window <= 1_000_000:
         print("error: --window must be in 1..1000000", file=sys.stderr)
-        return 2
-    if args.no_override and "unlock" in binary.name:
-        print("error: --no-override with an agy-unlock launcher will re-inject the override; "
-              "point --binary at the underlying agy binary", file=sys.stderr)
         return 2
     auto_cleanup = not bool(args.workdir)
     if args.workdir:

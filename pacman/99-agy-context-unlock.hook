@@ -20,4 +20,4 @@ Target = antigravity-cli
 [Action]
 Description = Patching /usr/bin/agy to unlock context window limit (settings.json & override)...
 When = PostTransaction
-Exec = /usr/bin/python3 /path/to/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place --yes --allow-system --allow-unknown
+Exec = /usr/bin/python3 /path/to/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place

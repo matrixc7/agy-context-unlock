@@ -1,390 +1,174 @@
 # 二进制补丁与脚本实现详解（`agy_context_unlock.py`）
 
-> 本文档面向开发者、系统管理员与逆向工程研究人员，详细说明 `agy_context_unlock.py`（当前版本 `v2.3.0`）的内部实现原理、Go 1.18+ 符号表动态定位算法、5 处核心补丁（约 42 字节）的 x86-64 反汇编前后对比，以及 `/model` 持久化闭环与无头 `agy acp` 环境变量兜底机制。
->
-> 文档同时给出 **`1.5.7`**（旧形态锚点，`SHA256: 5df525a2d6908989…`）与 **`1.5.17` / `1.5.18`**（新形态锚点，`SHA256: f3f384bd2c15a74a…` / `7c96ad8c944c1a8d…`）两套地址；已实机验证 `1.5.3`、`1.5.7`、`1.5.9`、`1.5.11`、`1.5.12`、`1.5.13`、`1.5.17`、`1.5.18` 共 8 个构建。`1.5.7` 之前的补丁线保存在标签 **`v1.5.5`**。配套文档导航：
-> - 通俗概念导读与双通道差异见 [《原理与使用指南》（`overview-and-guide.md`）](overview-and-guide.md)
-> - 全部命令选项、部署方式、验证工具与支持契约见 [《CLI 命令参考、安全机制与支持契约》（`cli-and-support-scope.md`）](cli-and-support-scope.md)
-> - 双通道原始取证报告见 [《Google OAuth 原生通道技术报告》（`mechanism-native-oauth.md`）](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》（`mechanism-enterprise-gateway.md`）](mechanism-enterprise-gateway.md)
+> 本文档面向开发者与逆向工程读者，说明当前 `main`（`agy_context_unlock.py --version` 输出 `2.5.0`，面向 `antigravity-cli` `1.5.19+` 单一布局）的单文件结构、ELF64 与 Go `pclntab` 动态解析流程、5 处核心补丁的机器码前后对照与相对跳转计算。
+> - `1.5.18` 及更早版本的旧布局、静态地址表与演进记录请查阅历史 Git 标签 `v1.5.5`、`v1.5.18`、`v1.5.19` 与 `v1.5.28`。
+> - 全部 CLI 选项、单份备份语义、部署方式与退出码见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
+> - 面向新手的原理导读见 [《原理与使用指南》](overview-and-guide.md)；`1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
 
 ---
 
-## 1. 设计目标与架构概览
+## 1. 单文件架构分区
 
-`antigravity-cli`（`/usr/bin/agy`）是一个体积约 268 MiB（280,564,136 字节）的 Go 语言编译生成的 Linux x86-64 PIE（位置无关可执行）二进制文件。为了在不依赖外部工具链的前提下安全、可靠地解除其 256K 本地上下文压缩限制，`agy_context_unlock.py` 采用以下架构设计：
+`agy_context_unlock.py` 保持单文件、零第三方依赖（仅使用 Python 3 标准库），便于直接复制部署供 Pacman Hook 调用。文件内部按以下职责顺序分区：
 
-1. **零外部依赖**：完全基于 Python 3 标准库（`struct`、`hashlib`、`tempfile` 等）实现 ELF64 与 Go `pclntab` 解析，无需安装 `objdump`、`radare2` 或任何第三方 Python 包即可独立运行。
-2. **动态符号定位而非硬编码文件偏移**：先通过 Go 运行时符号表找到目标函数的精确起止边界 `[fn.va, fn.end)`，再在函数内部匹配唯一指令签名或以 `call rel32` 目标符号为锚点定位。即使小版本更新导致函数地址整体偏移或局部栈槽位移（如 `1.5.14`），脚本仍可利用 `--allow-unknown` 自动完成定位与修补。
-3. **打通原生持久化闭环与 ACP 无头覆盖**：一方面恢复 `store.(*Store).ContextWindow` 到 `store.(*Store).ContextWindowChoice` 的调用链，使 `~/.gemini/antigravity-cli/settings.json` 与交互式 `/model` 菜单直接生效；另一方面在 `buildCascadeConfigInternal` 中为无头 `agy acp` 路径增加 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 兜底读取，同时保持交互模式与未设环境变量时的原厂行为不变。
+- **ELF64 读取层（`Section`、`Segment`、`ELFFile`）**：校验 ELF64 小端序与 x86-64（`e_machine == 0x3E`），提供 `va_to_off(va, executable=False)`（按 section 优先、segment 次之映射；仅 `GoSymbols._plausible_base` 传入 `executable=True` 以过滤 `SHF_EXECINSTR` / `PF_X`，`Unlocker.func_bytes` 使用默认 `executable=False`）、反向 `off_to_va(off)`，以及扫描 `SHT_RELA` 提取 `R_X86_64_RELATIVE`（type `8`）重定位表。
+- **Go 符号解析层（`GoFunc`、`GoSymbols`）**：定位 Go 1.18+ `pclntab` 主函数表并构建函数名到 `[va, end)` 的索引。
+- **补丁规格与匹配辅助（`Patch`、`PatchResult`、`wildcard_pattern`、`match_pattern`、`SETTINGS_WINDOW_PATTERN`、`SETTINGS_WINDOW_MOV_LEN`）**：`Patch` 为冻结数据类，仅包含 `key`、`symbol`、`description` 与单一显式定位函数引用 `inspect`，不保存示意占位字节。
+- **核心修补器与注册表（`Unlocker`、`PATCHES`）**：`Unlocker` 提供 5 个同签名的定位器方法（`_inspect_ui_selector`、`_inspect_store_gate`、`_inspect_settings_window`、`_inspect_model_gate`、`_inspect_acp_override`），统一返回 `(state, file_offset, va, resolved_new_bytes)`（`state` 为 `"clean"` 或 `"patched"`）；`inspect_patch(p)` 每次直接读取当前内存 `self.data` 的目标函数切片并调用 `p.inspect`（不做定位缓存）；`apply(p)` 仅修改内存 `bytearray` 并返回状态为 `"applied"` 或 `"already"` 的 `PatchResult`。`PATCHES` 在 `Unlocker` 定义后一次性声明并直接绑定这 5 个方法引用。
+- **CLI 命令与持久化原语**：`cmd_locate`、`cmd_patch`、`_ensure_backup`（单份备份）、`_atomic_write`（同目录临时文件 + `flush` + `fsync` + `chmod` + `os.replace`）、`cmd_verify`、`cmd_restore`、`PACMAN_HOOK_TEMPLATE`、`cmd_pacman_hook`、`build_parser` 与 `main`。
 
 ---
 
-## 2. ELF64 与 Go `pclntab` 动态符号解析器
+## 2. ELF64 与 Go `pclntab` 动态符号解析
 
-脚本的第一部分（`ELFFile` 与 `GoSymbols` 类）负责从二进制文件中还原出全部 Go 函数的名称与虚拟地址区间：
-
-```text
-[读取 ELF64 二进制文件]
-        │
-        ▼
-1. 解析 Section 与 Segment 映射 (ELFFile)
-   ├── 校验 ELF64 小端序与 x86-64 架构 (e_machine == 0x3e)
-   ├── 提供虚拟地址与文件偏移的双向转换 (va_to_off / off_to_va)
-   ├── 提供可执行权限校验 (va_to_off_exec: 检查 SHF_EXECINSTR=0x4 与 PF_X=0x1)
-   └── 扫描 SHT_RELA 动态重定位表，提取所有 R_X86_64_RELATIVE (type 8) 映射
-        │
-        ▼
-2. 定位 Go 运行时主函数表 (GoSymbols._find_pclntab)
-   ├── 搜索 Go 1.18+ pclntab 魔数 0xFFFFFFF1 (小端字节 f1 ff ff ff 00 00)
-   ├── 校验 minLC (1/2/4)、指针宽度 (8)、函数数量 nfunc 及首函数名可见性
-   └── 结合 SHT_RELA 重定位表，优先选择被 runtime.moduledata 引用的主表
-        │
-        ▼
-3. 推导代码段基址与函数边界 (_find_text_base & _build)
-   ├── 在 PIE 构建中，pclntab 表头的 textStart 为 0，函数表记录的是相对偏移 entryoff
-   ├── 脚本通过指向 pclntab_va 的重定位槽定位 moduledata 结构体，
-   │   读取其 +0xa0 (minpc) 与 +0xb0 (text) 槽位，获得精确代码基址 text_base
-   └── 遍历全部函数记录，计算每个函数的虚拟地址 va = text_base + entryoff
-       及下一函数起点 end，构建完整的符号查找表
+```mermaid
+flowchart TD
+    Read["读取 ELF64 x86-64 小端序二进制"] --> Reloc["解析节/段表与 R_X86_64_RELATIVE 重定位"]
+    Reloc --> FindTab["GoSymbols._find_pclntab 搜索 0xFFFFFFF1 0x00 0x00"]
+    FindTab --> Filter["校验 minLC(1/2/4)、ptrSize(8)、nfunc、首函数名 ASCII 与表界"]
+    Filter --> Mod["_moduledata_texts 检查是否存在 slot+0xa0 == slot+0xb0 != 0"]
+    Mod --> Base["GoSymbols._find_text_base 依次尝试 moduledata、header textStart、.text+0x80、.text"]
+    Base --> Plaus["_plausible_base 以 va_to_off(..., executable=True) 抽检函数入口字节"]
+    Plaus --> Build["_build 按 (entryoff, funcoff, name) 排序并推导 [va, end)"]
 ```
 
-在 `agy` 1.5.7 上运行 `python3 agy_context_unlock.py locate --binary /usr/bin/agy`，解析器输出：
-
-```text
-[i] text   : va=0x6eef000 off=0x6eef000 size=0x402f1b0
-[i] go     : pclntab_off=0x17652a0 minLC=1 nfunc=187711 text_base=0x6eef080
-[i] symbols: 185124
-```
-
-1.5.7 的 `pclntab` 主表位于 `0x17652a0`；指向它的 `moduledata` 结构体位于 `0xd2406c0`，其 `+0xa0` / `+0xb0` 重定位值均为 `0x6eef080`，即代码基址。7 个关键锚点函数如下：
-
-| 符号后缀 | 虚拟地址（VA） | 函数结束地址 | 作用 |
-|---|---:|---:|---|
-| `model.SelectorModel.offersContextWindow` | `0xa6a03c0` | `0xa6a05c0` | 控制 `/model` 菜单是否显示 `Context` 档位切换器 |
-| `store.(*Store).ContextWindowChoice` | `0xa3fdea0` | `0xa3fdee0` | 读取并校验 `settings.json` 中的 `"contextWindow"` 字段 |
-| `store.(*Store).ContextWindow` | `0xa3fdee0` | `0xa3fe160` | 解析当前生效的上下文窗口字符串（白名单、环境变量、配置文件） |
-| `store.AutoCompactOverrideSpec` | `0xa3fdc00` | `0xa3fdc40` | 读取并去空白 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量（供 `acp-override` 兜底调用） |
-| `backend.ContextWindow.MaxTokenLimit` | `0xa0789e0` | `0xa078a60` | 将 `"900K"` / `"512K"` / `"900000"` 解析为整数 Token 上限 |
-| `backend.(*ServerBackend).buildCascadeConfigInternal` | `0xa08c3a0` | `0xa08d180` | 将上下文窗口上限写入 `CheckpointConfig.MaxTokenLimit` |
-| `utils.GetCheckpointConfig` | `0x84f5ce0` | `0x84f6220` | 推导模型默认 Checkpoint 配置（含 `256000` 兜底钳位） |
-
-同一组锚点在 **`1.5.17` / `1.5.18`**（`1.5.14` 重构后的新形态）中如下。注意解析函数已改名为 `AutoCompactWindow`，`ContextWindow` 只剩一个 `0x40` 字节的尾调用包装：
-
-| 符号后缀 | `1.5.17` VA | 函数大小 | 说明 |
-|---|---:|---:|---|
-| `model.SelectorModel.offersContextWindow` | `0xb1e6b80` | `0x220` | 未变职责 |
-| `store.(*Store).ContextWindowChoice` | `0xaf29a60` | `0x40` | 改为读取 `cliSetting.ContextWindow` 的 `+0x78` / `+0x80`（1.5.7 为 `+0x70` / `+0x78`） |
-| `store.(*Store).AutoCompactWindow` | `0xaf29aa0` | `0x1c0` | **新**：真正的解析体，含白名单门禁与 `settings.json` 回退分支 |
-| `store.(*Store).ContextWindow` | `0xaf29c60` | `0x40` | 退化为 `call AutoCompactWindow; leave; ret`，二进制内无调用者 |
-| `store.AutoCompactOverrideSpec` | `0xaf28c80` | `0x40` | 未变职责 |
-| `backend.ContextWindow.MaxTokenLimit` | `0xa014140` | `0x80` | 将 `"900K"` / `"512K"` / `"900000"` 解析为整数 Token 上限 |
-| `backend.(*ServerBackend).buildCascadeConfigInternal` | `0xa028fa0` | `0xe00` | 未变职责 |
-| `utils.GetCheckpointConfig` | `0x8bbd6e0` | `0x540` | 未变职责 |
-
-> 以上地址同时被脚本内置为 `ANCHORS_BY_BUILD` 自检表（按 `sha256[:16]` 索引），`self-test` 会逐一比对；对本表未收录的构建，自检自动降级为“仅做结构校验”，不会误报失败。
+- `GoSymbols.find(suffix)` 先查精确键，再匹配 `.suffix` 或 `/suffix` 后缀；若命中多个不同 `(entryoff, va)` 直接抛出歧义错误 `BinaryError`。
+- 本脚本不内置 `sha256` 已知构建表或绝对虚拟地址锚表；跨版本定位完全依赖以下 7 个 Go 符号：
+  - `model.SelectorModel.offersContextWindow`
+  - `store.(*Store).AutoCompactWindow`
+  - `store.(*Store).ContextWindowChoice`
+  - `store.AutoCompactOverrideSpec`
+  - `backend.ContextWindow.MaxTokenLimit`
+  - `backend.(*ServerBackend).buildCascadeConfigInternal`
+  - `proto.Equal`（以及调用目标 `backend.(*ServerBackend).ContextWindow`）
 
 ---
 
-## 3. 交互式 `/model` 菜单与 `settings.json` 持久化的逆向分析
+## 3. 交互式 `/model` 持久化符号链概要
 
-许多用户与开发者关心一个问题：**在 `/model` 菜单中手动切换上下文长度（`256K` / `512K` / `900K`）后，该设置是否会自动持久化（下次启动依然保留）？其底层是如何实现的？**
+`/model` 的写入侧持久化已由上游实现，补丁仅恢复读取侧与门禁放行（面向新手的流程图与使用口径见 [《原理与使用指南》第 1.3 节](overview-and-guide.md#13-交互式-model-菜单与-settingsjson-的上下文配置是如何持久化的为什么原版不生效)）：
 
-通过对 `model.SelectorModel` 与 `store.Manager` 相关函数的完整反汇编，证实 **`agy` 原生已完整实现了 `/model` 切换后的磁盘持久化写入逻辑**。1.5.7 中的相关函数地址为：
-
-| 函数 | 1.5.7 VA |
-|---|---:|
-| `model.SelectorModel.gaugeHints` | `0xa6a0d80` |
-| `model.SelectorModel.windowFor` | `0xa6a07a0` |
-| `model.SelectorModel.Update` | `0xa69bda0` |
-| `model.SelectorModel.selectRow` | `0xa69d460` |
-| `model.SelectorModel.windowToSave` | `0xa6a08c0` |
-| `model.SelectorModel.selectRow.func1` | `0xa765100` |
-| `store.(*Manager).SetContextWindow` | `0xa3fe160` |
-| `store.(*Manager).WriteCliSettings` | `0xa3ee620` |
-| `store.(*Manager).syncContextWindow` | `0xa3fe300` |
-
-### 3.1 打开 `/model` 时的状态回显与按键绑定
-
-1. **按键提示渲染（`gaugeHints`，`0xa6a0d80`）**：
-   - 在 `0xa6a0f30` 处调用 `offersContextWindow`（`0xa6a03c0`）。当返回 `true` 时，向底部快捷键栏追加 `Tab` → `"Context"` 提示。
-2. **当前档位回显（`windowFor`，`0xa6a07a0`）**：
-   - `windowFor` 先调用 `offersContextWindow`（`0xa6a0836`）；随后在 `0xa6a0882` 读取 `cliSetting.ContextWindow` 的字符串指针/长度（`+0x70` / `+0x78`），并在 `0xa6a088a` 调用 `backend.ParsePresetContextWindow`（`0xa0788e0`）校验 `"256K"` / `"512K"` / `"900K"`。
-   - 每次打开 `/model` 菜单时，UI 直接从 `settings.json` 对应的内存结构 `cliSetting.ContextWindow` 读取已保存的档位进行展示。
-
-### 3.2 按 `Tab` 键循环切换档位
-
-- 在 `/model` 界面按下 **`Tab` 键**时，`SelectorModel.Update`（`0xa69bda0`）检查 `offersContextWindow` 为 `true` 后执行档位循环。1.5.7 中未导出独立的 `cycleWindow` 符号，档位循环逻辑位于 `Update`/相关选择器方法内。
-- 档位数组仍为 4 个元素：`["" (默认), "256K", "512K", "900K"]`，索引加 1 取模，并将新档位暂存至选择器的 `windowOverrides` 映射表。
-
-### 3.3 按 `Enter` 键确认时的磁盘持久化（写入 `settings.json`）
-
-- 当用户按下 **`Enter` 键**确认选择时，触发 `SelectorModel.selectRow`（`0xa69d460`）：
-  1. 在 `0xa69d580` 调用 `SelectorModel.windowToSave`（`0xa6a08c0`），检查 `windowOverrides` 中是否有新的上下文窗口选择，并与当前 `cliSetting.ContextWindow` 比较是否发生变更。
-  2. 若发生变更，闭包 `SelectorModel.selectRow.func1`（`0xa765100`）在 `0xa76515a` 处调用 **`store.(*Manager).SetContextWindow`（`0xa3fe160`）**。
-  3. `SetContextWindow` 复制当前 `Store.cliSetting` 结构体，将新的窗口字符串写入偏移 `+0x70` / `+0x78`（即 `ContextWindow` 字段，JSON 标签为 `json:"contextWindow,omitempty"`），随后在 `0xa3fe2a0` 调用 **`store.(*Manager).WriteCliSettings`（`0xa3ee620`）**。
-  4. `WriteCliSettings` 将更新后的配置序列化写入磁盘文件 **`~/.gemini/antigravity-cli/settings.json`**，并调用 `propagateBackendSettings`（`0xa3f0b80`）→ `syncContextWindow`（`0xa3fe300`）刷新后端配置；`syncContextWindow` 在 `0xa3fe347` 调用 `store.(*Store).ContextWindow`（`0xa3fdee0`）。
-
-### 3.4 原版未生效的根源：读取链路断裂
-
-既然 `/model` 菜单按 `Tab` + `Enter` 能够将 `"contextWindow": "900K"` 持久化写入 `~/.gemini/antigravity-cli/settings.json`，为何原版 `agy` 在下次启动或发请求时仍按 `256,000` 压缩？
-
-原因在于读取侧函数 `store.(*Store).ContextWindow`（`0xa3fdee0`）：
-
-- 在该函数正上方 64 字节处，存在专门读取 `settings.json` 的辅助函数 **`store.(*Store).ContextWindowChoice`（`0xa3fdea0`）**：
-  ```text
-  000000000a3fdea0 <store.(*Store).ContextWindowChoice>:
-   a3fdeae: mov  (%rax),%rcx        # rcx = s.cliSetting (*types.CliSetting)
-   a3fdeb1: test %rcx,%rcx
-   a3fdeb4: je   a3fdec7
-   a3fdeb6: mov  0x70(%rcx),%rax    # rax = s.cliSetting.ContextWindow.ptr
-   a3fdeba: mov  0x78(%rcx),%rbx    # rbx = s.cliSetting.ContextWindow.len
-   a3fdec0: call 0xa0788e0          # backend.ParsePresetContextWindow ("256K"/"512K"/"900K")
-   a3fdec5: leave
-   a3fdec6: ret
-  ```
-  1.5.7 中 `Store.cliSetting` 指针位于 `+0x0`，因此函数入口读取 `(%rax)`（1.5.1 中为 `+0x10`）；`ContextWindow` 字段偏移 `+0x70/+0x78` 未变。
-
-- 然而，在 `store.(*Store).ContextWindow`（`0xa3fdee0`）检查完环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 为空之后（`0xa3fe005`），原版代码去检查了 `s.featureProvider` 是否实现内部接口 `*types.FeatureFlagReader`。1.5.7 中该字段位于 `+0x58`（1.5.5 及更早为 `+0xb8`）。在外部发布版本中该类型断言分支直接跳回返回空字符串 `""`，导致 `ContextWindowChoice`（`0xa3fdea0`）在整个二进制中没有任何调用者。
+- 快捷键提示渲染 `model.SelectorModel.gaugeHints` 与当前值回显 `model.SelectorModel.windowFor` 均先询问 `model.SelectorModel.offersContextWindow`。
+- 确认选择时经 `SelectorModel.selectRow` → `SelectorModel.windowToSave` → `store.(*Manager).SetContextWindow` → `store.(*Manager).WriteCliSettings` 写入 `~/.gemini/antigravity-cli/settings.json`，并经 `store.(*Manager).syncContextWindow` 调用 `store.(*Store).AutoCompactWindow`。
+- 在公开发布构建中，`AutoCompactWindow` 的白名单仅放行单个模型，且环境变量为空后的回退分支检查 `featureProvider`（始终为 `nil`），绕过了同包辅助函数 `store.(*Store).ContextWindowChoice`（负责读取并经 `backend.ParsePresetContextWindow` 校验 `"256K"` / `"512K"` / `"900K"`）。
 
 ---
 
-## 4. 五个核心补丁（`1.5.7` 锚点约 42 字节；`1.5.14+` 为 42–43 字节）逐字节详解
+## 4. 五处核心补丁逐项详解（`1.5.19+`）
 
-为了将交互式配置读取链与无头 ACP 环境变量兜底链全部打通，`agy_context_unlock.py` 定义了 5 个必选补丁与 1 个可选补丁。总改动字节数取决于各版本指令字节的重合程度（`1.5.17` 为 **42 字节**、`1.5.18` 为 **43 字节**），脚本自检按“实际逐字节差异”统计，不写死常数。
+> 下文指令偏移（如 `+0x0`、`+0x5`）均为相对补丁位点的示意偏移，并非特定版本的绝对虚拟地址。`patch` 输出的修改字节数（`changed_bytes`）按替换前后实际不等的字节逐个统计，可能小于补丁跨度。
 
-> **地址标注约定**：下文以 `1.5.7` 的反汇编为例（便于与历史报告对照），并在需要时并列给出 `1.5.17` 的对应形态。两套布局的差异集中在补丁 2/3 的「`1.5.14+` 形态」说明中。
+### 补丁 1：`ui-selector`（6 字节，固定字节匹配）
 
-### 补丁 1：`ui-selector`（修改 6 字节）
-
-- **目标函数**：`model.SelectorModel.offersContextWindow`（`0xa6a03c0`）
-- **文件偏移 / 虚拟地址**：`0xa6a03c0`
-- **作用**：在函数入口直接令 `%eax = 1` 并返回，使 `/model` 菜单对所有模型（含原生 Flash 与网关自定义模型）开放 `[Tab] Context` 档位切换器与持久化保存。
+- **目标符号**：`model.SelectorModel.offersContextWindow`
+- **定位器**：`Unlocker._inspect_ui_selector`（复用 `_inspect_fixed`，要求函数内 `old` 恰好命中 1 次）
 - **指令对比**：
   ```text
   修改前 (49 89 e4 49 81 ec):
-    a6a03c0: 49 89 e4                mov    %rsp,%r12
-    a6a03c3: 49 81 ec 68 3d 00 00    sub    $0x3d68,%r12
+    +0x0: 49 89 e4             mov  %rsp, %r12
+    +0x3: 49 81 ec ...         sub  $<framesize>, %r12   # 仅覆盖前 3 字节
 
   修改后 (b8 01 00 00 00 c3):
-    a6a03c0: b8 01 00 00 00          mov    $0x1,%eax
-    a6a03c5: c3                      ret
+    +0x0: b8 01 00 00 00       mov  $0x1, %eax
+    +0x5: c3                   ret
   ```
 
-### 补丁 2：`store-gate`（匹配 11 字节，实际修改 5 字节）
+### 补丁 2：`store-gate`（匹配 11 字节，固定字节匹配）
 
-- **目标函数**：`store.(*Store).ContextWindow`（`0xa3fdee0`）
-- **文件偏移 / 虚拟地址**：`0xa3fdfa9`（函数内偏移 `+0xc9`）
-- **作用**：原版在 `0xa3fdf52..0xa3fdfa2` 循环比对白名单（仅含 `"Gemini 4 Argon"`），未命中时在 `0xa3fdfa9` 将 `%rax` 赋值为 `-1`，随后在 `0xa3fdfb3` 因 `jl`（小于 0）跳转至 `0xa3fdff2` 直接返回空串。补丁将该处的 `mov $-1, %rax` 替换为 `xor %rax, %rax`（`%rax = 0`）加 4 个 `nop`，使所有模型均通过白名单检查。
+- **目标符号**：`store.(*Store).AutoCompactWindow`
+- **定位器**：`Unlocker._inspect_store_gate`（复用 `_inspect_fixed`）
+- **作用**：将白名单未命中时的 `mov $-1, %rax` 改为 `xor %rax, %rax` 加 4 个 `nop`，使后续 `test %rax, %rax; jl` 不再跳转至空返回路径。
 - **指令对比**：
   ```text
   修改前 (48 c7 c0 ff ff ff ff 48 85 c0 7c):
-    a3fdfa9: 48 c7 c0 ff ff ff ff    mov    $0xffffffffffffffff,%rax
-    a3fdfb0: 48 85 c0                test   %rax,%rax
-    a3fdfb3: 7c 3d                   jl     a3fdff2
+    +0x0: 48 c7 c0 ff ff ff ff mov  $-1, %rax
+    +0x7: 48 85 c0             test %rax, %rax
+    +0xa: 7c <rel8>            jl   <empty_return>
 
   修改后 (48 31 c0 90 90 90 90 48 85 c0 7c):
-    a3fdfa9: 48 31 c0                xor    %rax,%rax
-    a3fdfac: 90 90 90 90             nop ; nop ; nop ; nop
-    a3fdfb0: 48 85 c0                test   %rax,%rax
-    a3fdfb3: 7c 3d                   jl     a3fdff2
+    +0x0: 48 31 c0             xor  %rax, %rax
+    +0x3: 90 90 90 90          nop; nop; nop; nop
+    +0x7: 48 85 c0             test %rax, %rax
+    +0xa: 7c <rel8>            jl   <empty_return>
   ```
-- **`1.5.14+` 形态**：11 字节门禁指令完全不变，只是所在函数变为 `store.(*Store).AutoCompactWindow`（`1.5.17` 中为 `0xaf29bcb`，函数内偏移 `+0x12b`）。脚本通过“哪个候选符号的函数体内含该门禁签名”自动选中函数，因此无需改动补丁字节。
 
-### 补丁 3：`settings-window`（匹配 14 字节，实际修改 8 字节）
+### 补丁 3：`settings-window`（21 字节 `rel8` 或 25 字节 `rel32`，通配 + 动态跳转）
 
-- **目标函数**：`store.(*Store).ContextWindow`（`0xa3fdee0`）
-- **文件偏移 / 虚拟地址**：`0xa3fe005`（函数内偏移 `+0x125`）
-- **作用**：在 `0xa3fdffa` 调用 `store.AutoCompactOverride` 检查环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 后：
-  - 若环境变量非空（`test %rbx, %rbx; jne 0xa3fe02a`），优先返回环境变量的值；
-  - 若环境变量未设置（默认情况），执行流落入 `0xa3fe005`。补丁将原本读取 `s.featureProvider`（1.5.7 位于 `+0x58`）的指令替换为将 `Store` 指针（`0x108(%rsp)`）装入第一参数寄存器 `%rax`，直接调用上方的 `store.(*Store).ContextWindowChoice`（`0xa3fdea0`）读取 `settings.json` 中的 `"contextWindow"`，随后 `leave; ret` 返回结果。
-- **动态相对偏移计算**：脚本在打补丁时通过 `Unlocker._resolve_patch_new_bytes` 动态计算 `ContextWindowChoice.va - (site_va + 13)` 的 32 位有符号相对偏移（1.5.7 中为 `0xa3fdea0 - 0xa3fe012 = -0x172`，编码为 `e8 8e fe ff ff`）。
-- **1.5.7 签名变更**：1.5.5 及更早的 14 字节签名为
-  `48 8b 8c 24 08 01 00 00 48 8b 89 b8 00 00 00`
-  （`mov 0x108(%rsp),%rcx; mov 0xb8(%rcx),%rcx`）；1.5.7 的 `featureProvider` 偏移改为 `+0x58`，因此签名更新为
-  `48 8b 8c 24 08 01 00 00 48 8b 49 58`。
+- **目标符号**：`store.(*Store).AutoCompactWindow`（返回 `(window string, source string)` 共 4 个字：`%rax/%rbx` 与 `%rcx/%rdi`）
+- **定位器**：`Unlocker._inspect_settings_window`
+- **匹配与生成规则**：
+  - 使用通配常量 `SETTINGS_WINDOW_PATTERN = wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??")`（保留栈槽与结构体字段两个通配字节，`SETTINGS_WINDOW_MOV_LEN = 5`），要求函数内恰好匹配 1 处（零命中或多命中均抛出 `BinaryError`）。
+  - 复制前 5 字节 `mov disp8(%rsp), %rdx`，清除 `ModRM.reg`（`mov[2] &= 0xC7`）改为加载到 `%rax`，并核对 `mov[3] == 0x24`（`(%rsp)` SIB 寻址）。
+  - 计算 `call store.(*Store).ContextWindowChoice` 的 32 位有符号相对位移并校验范围：`rel = choice_va - (site_va + SETTINGS_WINDOW_MOV_LEN + 5)`（当前即 `site_va + 10`）。
+  - 通过 `_parse_test_then_jcc` 解析紧随匹配模式之后的 `test %r64, %r64; je <target_idx>`，同时兼容 `rel8`（`74 cb`，2 字节）与 `rel32`（`0f 84 cd`，6 字节，应对 `1.5.28+` 函数增长后的长跳转）。
+  - 调用 `_encode_jcc_near(target_idx - (i + je_off))` 以函数切片内相对偏移换算并选择最短可达 `je` 编码（`target_idx` 与 `i` 均为函数 `blob` 偏移，当前 `je_off = 5 + 5 + 3 = 13`）。
+  - 末尾写入 `31 c9 31 ff c9 c3`（清零第二字符串返回寄存器 `%ecx`/`%edi` 后 `leave; ret`），并校验注入序列既不覆盖原上游跳转目标（`i < target_idx < i + len(new_bytes)`），也不越过函数末尾（`i + len(new_bytes) > len(blob)`）。
+- **指令对比**（以 `0x78` / `0x58` 为示意位移）：
+  ```text
+  修改前:
+    +0x0: 48 8b 54 24 78       mov  0x78(%rsp), %rdx        # Store 指针
+    +0x5: 48 8b 72 58          mov  0x58(%rdx), %rsi        # featureProvider
+    +0x9: 48 85 f6             test %rsi, %rsi
+    +0xc: 74 <r8> / 0f 84 <r32> je  <upstream_fallback>     # 上游默认兜底（含 512K）
+
+  修改后（21B 或 25B）:
+    +0x0: 48 8b 44 24 78       mov  0x78(%rsp), %rax
+    +0x5: e8 <rel32>           call store.(*Store).ContextWindowChoice
+    +0xa: 48 85 db             test %rbx, %rbx              # settings.json 是否含预设
+    +0xd: 74 <r8> / 0f 84 <r32> je  <upstream_fallback>     # 无预设则跳回原上游目标
+    ... : 31 c9                xor  %ecx, %ecx              # 清零 source.ptr
+    ... : 31 ff                xor  %edi, %edi              # 清零 source.len
+    ... : c9 c3                leave; ret
+  ```
+- **已修补态识别**：`_find_settings_window_patched` 扫描 `48 8b 44 24 ?? e8 <rel32 -> ContextWindowChoice>` 后接 `test %r64, %r64; je (rel8|rel32)` 与 `31 c9 31 ff c9 c3`；多命中时同样抛出 `BinaryError`。
+
+### 补丁 4：`model-gate`（4 字节，实际改 1 字节，符号锚定）
+
+- **目标符号**：`backend.(*ServerBackend).buildCascadeConfigInternal`
+- **定位器**：`Unlocker._inspect_model_gate`
+- **锚定与校验**：通过 `_find_unique_call` 定位函数内唯一的 `call proto.Equal`，要求其后紧跟 `test %al, %al`（`84 c0`）与 `jne`（`75`）或 `jmp`（`eb`），并由 `_validate_exit_stub` 校验紧随其后的退出桩为 `mov disp8|disp32(%rsp), %rcx`、零或多个 `nop` 填充、`jmp rel8|rel32`，且跳转位移与退出桩长度严格相等。
 - **指令对比**：
   ```text
-  修改前 (48 8b 8c 24 08 01 00 00 48 8b 49 58 90):
-    a3fe005: 48 8b 8c 24 08 01 00 00 mov    0x108(%rsp),%rcx
-    a3fe00d: 48 8b 49 58             mov    0x58(%rcx),%rcx
-    a3fe011: 90                      nop
+  修改前:
+    +0x0: 84 c0                test %al, %al
+    +0x2: 75 <stub_len>        jne  <write_max_token>
+    +0x4: ...                  # exit stub: mov disp(%rsp), %rcx; [nop...]; jmp ret
 
-  修改后 (48 8b 84 24 08 01 00 00 e8 8e fe ff ff c9 c3):
-    a3fe005: 48 8b 84 24 08 01 00 00 mov    0x108(%rsp),%rax
-    a3fe00d: e8 8e fe ff ff          call   a3fdea0 <store.(*Store).ContextWindowChoice>
-    a3fe012: c9                      leave
-    a3fe013: c3                      ret
+  修改后:
+    +0x0: 84 c0                test %al, %al
+    +0x2: eb <stub_len>        jmp  <write_max_token>
   ```
-- **`1.5.14+` 形态（关键差异）**：重构后该分支的寻址形式与返回签名都变了，因此生成代码必须跟着变。
 
+### 补丁 5：`acp-override`（19 字节核心 + 尾部 `nop` 填充，符号锚定）
+
+- **目标符号**：`backend.(*ServerBackend).buildCascadeConfigInternal`
+- **定位器**：`Unlocker._inspect_acp_override`（复用 `_build_acp_core`）
+- **锚定与顺序独立性**：
+  - 通过 `_find_unique_call` 定位函数内唯一的 `call backend.(*ServerBackend).ContextWindow`，随后只读调用 `_inspect_model_gate` 借用 `mg_va + 4` 处的退出桩虚拟地址。由于 `_inspect_model_gate` 同时接受 `clean` 与 `patched` 两种状态，`acp-override` 与 `model-gate` 的应用顺序相互独立，无须先应用 `model-gate`。
+  - 校验原槽位依次为 `call backend.ContextWindow.MaxTokenLimit`、`test %eax, %eax; jne <stub_len>`（`85 c0 75`）、合法退出桩，且总槽位长度 `slot_len = 9 + skip_len >= 19`、槽位后紧跟 `mov %eax, disp(%rsp)`（`89 44 24`）。
+  - 核心序列为 19 字节（两个 `call rel32` 与一个跳向退出桩的 `je rel8` 均做位移范围检查），槽位大于 19 字节时在末尾补 `nop`（`0x90`）。
+- **指令对比**：
   ```text
-  修改前（1.5.17，store.(*Store).AutoCompactWindow +0x137 = 0xaf29bd7）:
-    af29bd7: 48 8b 54 24 70        mov    0x70(%rsp),%rdx      # Store 指针
-    af29bdc: 48 8b 52 58           mov    0x58(%rdx),%rdx      # s.featureProvider
+  修改前（slot_len >= 19B）:
+    +0x0: e8 <rel32>           call backend.ContextWindow.MaxTokenLimit
+    +0x5: 85 c0                test %eax, %eax
+    +0x7: 75 <stub_len>        jne  <after_slot>
+    +0x9: ...                  # exit stub: mov disp(%rsp), %rcx; [nop...]; jmp ret
 
-  修改后（16 字节）:
-    af29bd7: 48 8b 44 24 70        mov    0x70(%rsp),%rax
-    af29bdc: e8 7f fe ff ff        call   af29a60 <store.(*Store).ContextWindowChoice>
-    af29be1: 31 c9                 xor    %ecx,%ecx            # 第 3 个返回值（来源串 ptr）
-    af29be3: 31 ff                 xor    %edi,%edi            # 第 4 个返回值（来源串 len）
-    af29be5: c9                    leave
-    af29be6: c3                    ret
+  修改后（19B 核心 + 尾部 nop）:
+    +0x0: 48 85 db             test %rbx, %rbx
+    +0x3: 75 05                jne  +0xa
+    +0x5: e8 <rel32>           call store.AutoCompactOverrideSpec
+    +0xa: e8 <rel32>           call backend.ContextWindow.MaxTokenLimit
+    +0xf: 85 c0                test %eax, %eax
+    +0x11: 74 <rel8>           je   <model_gate_exit_stub>
+    +0x13: [90 ...]            nop padding
   ```
-
-  - **为什么要多补 4 个字节**：`AutoCompactWindow` 的签名是 `(window string, source string)`，即 **4 个返回字**（`%rax/%rbx` 与 `%rcx/%rdi`）。空路径的原厂代码是 `xor %eax,%eax; xor %ebx,%ebx; mov %eax,%ecx; mov %ebx,%edi`，因此注入的出口必须把 `%rcx`/`%rdi` 清零，否则调用方（如 `model.ContextModel.collectStats`）会把残留寄存器当成第二个字符串指针/长度。
-  - **如何判定返回字个数**：脚本读取门禁的 `jl` 目标块——`31 c0 31 db c9 c3` 判定为 2 字（`≤1.5.13`），`31 c0 31 db 89 c1 89 df c9 c3` 判定为 4 字（`1.5.14+`），并以函数名是否以 `AutoCompactWindow` 结尾作为兜底判据。
-  - **寻址形式自适应**：脚本按通配布局匹配 `mov disp(%rsp),%reg` + `mov 0x58(%reg),%reg`，把 ModRM 的 `reg` 字段清零改成 `%rax`，因此 `disp32`（8 字节指令）与 `disp8`（5 字节指令）两种形态都能直接复用。
-  - **不覆盖共享返回块**：`1.5.7` 的空返回块位于分支之前，`1.5.14+` 位于分支之后（`0xaf29bf8`）；脚本会校验注入长度不侵入该块，否则安全中止。
-
-- **`1.5.19+` 形态（布局 C，保留上游兜底）**：`1.5.19` 把该分支的第二个 `mov` 目标寄存器改为 `%rsi`、栈槽改为 `0x78`，并在其上方新增了一段“`gemini_api_key` 提供方默认 `512K`”的上游兜底。此时若仍采用“直接返回”，会在用户未设置 `settings.json` 时吞掉上游新默认值，因此改为**条件返回**。`1.5.19`–`1.5.27` 的上游 `je` 为 rel8；`1.5.28` 起函数增大，上游 `je` 变为 rel32（`0f 84 b7 00 00 00`），且补丁自身注入的 `je` 也超出 rel8 可达范围，脚本按需生成 rel8/rel32 两种编码：
-
-  ```text
-  修改前（1.5.19，AutoCompactWindow +0x13c = 0xb17817c）:
-    b17817c: 48 8b 54 24 78   mov  0x78(%rsp),%rdx     # Store
-    b178181: 48 8b 72 58      mov  0x58(%rdx),%rsi     # s.featureProvider
-    b178185: 48 85 f6         test %rsi,%rsi
-    b178188: 74 1b            je   b1781a5              # → 上游 gemini_api_key 兜底
-
-  修改后（21 字节）:
-    b17817c: 48 8b 44 24 78   mov  0x78(%rsp),%rax
-    b178181: e8 7a fe ff ff   call b178000 <store.(*Store).ContextWindowChoice>
-    b178186: 48 85 db         test %rbx,%rbx            # settings.json 是否给出档位
-    b178189: 74 1a            je   b1781a5              # 无 → 跳回上游兜底
-    b17818b: 31 c9            xor  %ecx,%ecx
-    b17818d: 31 ff            xor  %edi,%edi
-    b17818f: c9               leave
-    b178190: c3               ret
-  ```
-
-  即：`settings.json` 有 `"contextWindow"` 时优先返回；没有时保持与上游完全一致（`gemini_api_key` 提供方拿到 `512K`，其余为空）。
-
-### 补丁 4：`model-gate`（符号锚定 4 字节，实际修改 1 字节）
-
-> `1.5.19` 起退出桩在 `mov disp(%rsp),%rcx` 与 `jmp` 之间插入了一个 `nop`（`… 90 eb 7c`）。脚本的桩校验已放宽为“允许 nop 填充后再取 jmp”，因此 `model-gate` 与 `acp-override` 无需改字节即可继续生效。
-
-- **目标函数**：`backend.(*ServerBackend).buildCascadeConfigInternal`（`0xa08c3a0`）
-- **文件偏移 / 虚拟地址**：`0xa08d0cb`（`test` 指令位于 `0xa08d0c9`）
-- **定位方式（`v2.2.0` 起）**：通过函数内唯一的 `call proto.Equal` 指令锚定紧随其后的 `test %al,%al; jne <stub_len>`，并校验紧接在后的退出桩 `mov disp(%rsp),%rcx; jmp ret` 长度与跳转偏移一致，不再硬编码栈槽偏移 `0xb0(%rsp)`，因此可自动适配 `1.5.14` 的 `0x88(%rsp)` 栈槽位移。
-- **作用**：`buildCascadeConfigInternal` 在 `0xa08d083` 获取上下文窗口字符串（如 `"900K"`），并在 `0xa08d088` 调用 `ContextWindow.MaxTokenLimit()` 将其转换为整数 `900000`。但在写入 `CheckpointConfig.MaxTokenLimit`（`0xa08d0e9: mov %ecx, 0xc(%rax)`）前，`0xa08d0c4` 调用了 `proto.Equal` 比较模型对象。补丁将 `0xa08d0cb` 处的条件跳转 `jne`（`75`）改为无条件跳转 `jmp`（`eb`），确保任何非零窗口上限均无条件写入 `CheckpointConfig`。
-- **指令对比（以 `1.5.7` 为例）**：
-  ```text
-  修改前 (84 c0 75 0a):
-    a08d0c9: 84 c0                   test   %al,%al
-    a08d0cb: 75 0a                   jne    a08d0d7
-    a08d0cd: 48 8b 8c 24 b0 00 00 00 mov    0xb0(%rsp),%rcx   # 1.5.14 为 0x88(%rsp)
-
-  修改后 (84 c0 eb 0a):
-    a08d0c9: 84 c0                   test   %al,%al
-    a08d0cb: eb 0a                   jmp    a08d0d7
-    a08d0cd: 48 8b 8c 24 b0 00 00 00 mov    0xb0(%rsp),%rcx
-  ```
-
-### 补丁 5：`acp-override`（动态解析 19–22 字节）
-
-- **目标函数**：`backend.(*ServerBackend).buildCascadeConfigInternal`（`1.5.7` 为 `0xa08c3a0`，位于函数内 `+0xce8`）
-- **符号锚定与跨版本兼容（1.5.7–1.5.14+）**：`model-gate` 与 `acp-override` 分别通过函数内唯一的 `call proto.Equal` 与 `call backend.(*ServerBackend).ContextWindow` 指令进行符号定位，不硬编码栈槽偏移（例如 `1.5.14` 中 `CascadeConfig` 栈槽由 `0xb0(%rsp)` 变为 `0x88(%rsp)`，且退出跳转由 5 字节 `e9` 变为 2 字节 `eb`，槽位由 22 字节缩为 19 字节）。核心机器码恰好为 **19 字节**，在 22 字节槽位（`1.5.7`–`1.5.13`）自动末尾补 3 字节 `nop`，在 19 字节槽位（`1.5.14`）零填充精确落位。
-- **背景与原因**：在无头 ACP 模式（`agy acp`，如 Kettu）下，`cli/acp/server` 从未创建交互式 `store.Manager`，也从未调用 `ServerBackend.SetContextWindow()`，因此每次构造请求配置时 `ServerBackend.ContextWindow()` 均返回空串 `""`，导致 `MaxTokenLimit()` 返回 `0` 并直接跳过写入 `CheckpointConfig.MaxTokenLimit`。
-- **作用**：在 `call ServerBackend.ContextWindow` 之后先检查返回字符串长度 `%rbx`：
-  - 若非空（交互式 TUI 已由 `store.Manager` 设定），直接跳过兜底调用，完全不改变交互式行为；
-  - 若为空（ACP 模式或未设定），调用二进制内置函数 `store.AutoCompactOverrideSpec()`（即 `strings.TrimSpace(os.Getenv("AGY_CLI_AUTO_COMPACT_OVERRIDE"))`，零参数、无锁、返回 `(%rax, %rbx)`），再交由 `backend.ContextWindow.MaxTokenLimit()` 解析（原生支持 `"900K"`、`"512K"`、`"900000"` 等格式）；
-  - 若解析结果仍为 `0`（环境变量未设置或格式无效），短跳转复用 `model-gate` 紧后方的退出桩 `mov disp(%rsp), %rcx; jmp ret`（`1.5.7`–`1.5.13` 为 `0xb0(%rsp)`，`1.5.14` 为 `0x88(%rsp)`），保持原厂默认行为。
-- **Go 运行时安全校验**：该 19–22 字节区间完全位于单一常量 `pcsp`（栈帧深度恒定）、`UnsafePoint = -1`（安全点）与单一 `StackMapIndex` 区间内，且不修改任何指针槽位，对 Go GC、栈扩容与异步抢占完全安全。
-- **指令对比（以 1.5.7 锚点 `0xa08d088` 为例，目标偏移按构建动态计算）**：
-  ```text
-  修改前 (22 字节):
-    a08d088: e8 53 b9 fe ff          call   backend.ContextWindow.MaxTokenLimit
-    a08d08d: 85 c0                   test   %eax,%eax
-    a08d08f: 75 0d                   jne    a08d09e
-    a08d091: 48 8b 8c 24 b0 00 00 00 mov    0xb0(%rsp),%rcx
-    a08d099: e9 7d 00 00 00          jmp    a08d11b
-
-  修改后 (22 字节):
-    a08d088: 48 85 db                test   %rbx,%rbx
-    a08d08b: 75 05                   jne    a08d092
-    a08d08d: e8 <rel32>              call   store.AutoCompactOverrideSpec
-    a08d092: e8 <rel32>              call   backend.ContextWindow.MaxTokenLimit
-    a08d097: 85 c0                   test   %eax,%eax
-    a08d099: 74 <rel8>               je     a08d0cd   # model-gate 后的退出桩
-    a08d09b: 90 90 90                nop ; nop ; nop
-  ```
-
-### 可选补丁 6：`default-clamp`（默认不启用，通过 `--with-default-clamp` 开启）
-
-- **目标函数**：`utils.GetCheckpointConfig`（`0x84f5ce0`）
-- **文件偏移 / 虚拟地址**：`0x84f5e02`（函数内偏移 `+0x122`）
-- **作用**：将未配置任何窗口档位时的本地默认钳位常数 `0x3e800`（`256000`，小端字节 `00 e8 03 00`）替换为 `1048576`（`1 << 20`，小端字节 `00 00 10 00`）。由于补丁 1–5 已经打通了 `settings.json`、`/model` 菜单以及 ACP 环境变量的档位控制，保留默认 `256000` 钳位可使 `/model` 中的“默认”档位及未配置环境变量的 ACP 会话维持原厂行为，故该补丁默认设为可选。
+- **Go 运行时元数据说明**：此前针对早期 `1.5.7` / `1.5.14` 样本的静态分析曾记录该槽位处于单一常量 `pcsp`、`UnsafePoint = -1` 与单一 `StackMapIndex` 区间内；该结论属于历史样本证据，当前 `agy_context_unlock.py` 不会在每次修补时动态解析或校验 `pcsp` / `StackMapIndex`。
+- **与 `tools/gdb_verify.py` 的偏移约定**：`tools/gdb_verify.py` 从 `PATCHES` 按 `key` 取出 `model-gate` 与 `acp-override` 并调用 `inspect_patch`，其中 `GDB_VERIFY_OFF_LIMIT` 使用 `acp_va + (15 if acp_state == "patched" else 5)`（对应上述 `+0xf` 与 `+0x5` 处的 `MaxTokenLimit` 返回点）。若未来调整 `acp-override` 的发射指令布局，需同步更新 `tools/gdb_verify.py` 中的该偏移。
 
 ---
 
-## 5. 跨版本兼容性与备份安全记录（`1.5.7`–`1.5.14`）
+## 5. 命令行用法与验证入口
 
-### 5.1 `1.5.7` 结构体偏移修复记录
-
-| 项目 | 1.5.5 及更早（标签 `v1.5.5`） | 1.5.7–1.5.14（`main`） |
-|---|---|---|
-| `settings-window` 匹配签名 | `48 8b 8c 24 08 01 00 00 48 8b 89 b8 00 00 00` | `48 8b 8c 24 08 01 00 00 48 8b 49 58` |
-| `Store.featureProvider` 偏移 | `+0xb8` | `+0x58` |
-| `ContextWindowChoice` 逻辑 | 读取 `cliSetting.ContextWindow`（`+0x70/+0x78`） | 未变 |
-| 白名单 | `["Gemini 4 Argon"]` | 未变 |
-| `model-gate` / `acp-override` 定位 | 固定 12B 签名（无 `acp-override`） | 符号锚定 `call proto.Equal` 与 `call ServerBackend.ContextWindow` |
-
-1.5.7 升级后，旧脚本在 `settings-window` 处安全中止，输出：
-
-```text
-[!] settings-window: settings-window: expected bytes not found in store.(*Store).ContextWindow
-```
-
-这是因为旧签名覆盖了 `featureProvider` 的字段读取指令，而该结构体字段发生了位移。脚本的 `cmd_patch` 会先在内存中应用全部补丁，任一必选补丁失败即返回，**不会写回文件**，因此不会留下部分修补的二进制。
-
-### 5.2 `1.5.13`–`1.5.14` 符号锚定与增量备份保护（`v2.2.0`）
-
-1. **应对 `1.5.14` 的栈槽与短跳转变化**：
-   - 在 `1.5.14` 中，`buildCascadeConfigInternal` 的 `CascadeConfig` 栈槽从 `0xb0(%rsp)` 移至 `0x88(%rsp)`，同时 `acp-override` 退出桩内的 `jmp ret` 从 5 字节 `e9` 变为 2 字节 `eb`，导致原位可复用槽位从 22 字节缩减为 **19 字节**。
-   - `v2.2.0` 将 `model-gate` 与 `acp-override` 升级为基于 `call proto.Equal` 与 `call ServerBackend.ContextWindow` 的符号定位，动态校验退出桩（兼容 `disp8`/`disp32` 栈槽与 `eb`/`e9` 跳转），并将 `acp-override` 核心序列压至 **19 字节**（22 字节槽位末尾自动补 3×`nop`，19 字节槽位零填充精确落位），实现 `1.5.7`–`1.5.14+` 零手工适配。
-2. **原地修补备份的双重保护**：
-   - **跨软件包升级自动轮换（`_ensure_backup`）**：`--in-place` 会比对既有 `.agy-unlock-backup` 与当前源二进制的 SHA256；不一致时先将旧备份轮换为 `.agy-unlock-backup.<旧SHA前8位>`，再备份新版原厂二进制，避免 `restore` 误降级。
-   - **同版本增量叠加保留干净备份（`_backup_matches_clean_source`）**：当用户升级 `agy-context-unlock` 自身并在已含旧版补丁（例如旧版 4 补丁）的 `/usr/bin/agy` 上原地增量叠加新补丁（如新增 `acp-override`）时，脚本会将源二进制中已应用的补丁在内存中重放到既有 `.agy-unlock-backup` 上并核对 SHA256；若完全吻合，即证明既有备份正是干净原版，打印 `keeping existing clean backup` 并原地保留，不再误轮换或覆盖干净备份。
-
-### 5.3 GDB 零 Token 动态寄存器实测结果
-
-在 `1.5.7` 锚点及 `1.5.13` / `1.5.14` 上，通过 `tools/gdb_verify.py`（及 `agy acp` 同原理零 Token 断点）验证结果如下：
-
-| 场景 | 版本 | 环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `CTXWINDOW_STRING_LEN` | `CTXWINDOW_LIMIT` | `PROTO_EQUAL` | `WRITE_MAXTOKEN` |
-|---|---|---|---:|---:|---:|---:|
-| 交互式 `agy -p`（未修补） | `1.5.7` | *未设置* | `0` | `0` | *未触发* | *未写入* |
-| 交互式 `agy -p`（读 `settings.json` `"900K"`） | `1.5.7` / `1.5.13` | *未设置* | `4` | `900000` | `1` | `900000` |
-| 无头 `agy acp`（已修补 `v2.2.0`） | `1.5.13` | `900K` | `0`（兜底读入长度 `4`） | `900000` | `1` | `900000` |
-| 无头 `agy acp`（已修补 `v2.2.0`） | `1.5.13` | `900000` | `0`（兜底读入长度 `6`） | `900000` | `1` | `900000` |
-| 无头 `agy acp`（已修补 `v2.2.0`） | `1.5.13` | *未设置* | `0`（兜底读入长度 `0`） | `0` | *未触发* | *未写入（原厂默认）* |
-| 无头 `agy acp`（已修补 `v2.2.0`） | `1.5.14` | `900K` | `0`（兜底读入长度 `4`） | `900000` | `1` | `900000` |
-
----
-
-## 6. 命令行接口参考
-
-常用命令速查如下（全部子命令参数、三种部署模式、GDB/在线验证工具、退出码契约与故障排查详见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)）：
-
-```bash
-# 1. 解析二进制符号表并查看各补丁位点状态（只读）
-python3 agy_context_unlock.py locate --binary /usr/bin/agy
-
-# 2. 运行 1.5.7 锚点离线自检，验证 7 个锚点符号地址与 42 字节精确差异（只读）
-python3 agy_context_unlock.py self-test --binary /usr/bin/agy
-
-# 3. 生成修补后的二进制文件（默认输出为 /path/to/agy.patched）
-python3 agy_context_unlock.py patch --binary /usr/bin/agy --out /tmp/agy.patched
-
-# 4. 原地修补系统二进制（自动备份/轮换 /usr/bin/agy.agy-unlock-backup；1.5.7 之后兼容版本加 --allow-unknown）
-sudo python3 agy_context_unlock.py patch --binary /usr/bin/agy --in-place --yes --allow-system --allow-unknown
-
-# 5. 校验二进制文件中的 5 处必选补丁是否已生效（只读）
-python3 agy_context_unlock.py verify --binary /usr/bin/agy
-
-# 6. 生成 Arch Linux / EndeavourOS 的 Pacman 自动更新 Hook（推荐先安装至 /usr/local/share/agy-context-unlock/）
-sudo python3 agy_context_unlock.py pacman-hook \
-  --script-path /usr/local/share/agy-context-unlock/agy_context_unlock.py \
-  --write /etc/pacman.d/hooks/99-agy-context-unlock.hook
-
-# 7. 从备份还原原版二进制
-sudo python3 agy_context_unlock.py restore --binary /usr/bin/agy
-```
+全部 5 个子命令参数、单份备份与原子恢复语义、Pacman Hook 部署方式、GDB / 在线 / `mitmproxy` 验证工具及退出码契约均集中维护于 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)，历史版本的实测数据与 GDB 寄存器记录留存于对应归档标签（`v1.5.5`、`v1.5.18`、`v1.5.19`、`v1.5.28`）。
