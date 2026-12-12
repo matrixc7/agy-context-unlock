@@ -1,6 +1,6 @@
 # CLI 命令参考、安全机制与支持契约
 
-> 本文档是当前 `main`（`agy_context_unlock.py --version` 输出 `2.5.0`）的唯一操作参考，收录全部 5 个子命令及选项、交互式与无头 ACP 窗口配置步骤、原地修补与 Pacman Hook 部署方式、辅助验证工具、安全边界、退出码契约与故障排查。
+> 本文档是当前 `main`（`agy_context_unlock.py --version` 输出 `2.6.0`）的唯一操作参考，收录全部 5 个子命令及选项、交互式与无头 ACP 窗口配置步骤、原地修补与 Pacman Hook 部署方式、辅助验证工具、安全边界、退出码契约与故障排查。
 > - 原理导读、模型输出预留与历史双通道实验见 [《原理与使用指南》](overview-and-guide.md)。
 > - ELF64 / Go `pclntab` 解析与 5 处核心补丁汇编细节见 [《二进制补丁与脚本实现详解》](binary-patch-internals.md)。
 > - `1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
@@ -22,7 +22,7 @@
 ### 1.2 全局与各子命令选项说明
 
 - **顶层选项**
-  - `--version`：打印脚本版本号（当前 `main` 输出 `agy-context-unlock 2.5.0`）并退出。
+  - `--version`：打印脚本版本号（当前 `main` 输出 `agy-context-unlock 2.6.0`）并退出。
   - `-h` / `--help`：打印顶层或对应子命令的帮助信息。
 - **全部子命令共享选项**
   - `--binary <path>`：目标 `agy` 二进制路径，默认 `/usr/bin/agy`。
@@ -205,18 +205,18 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
 |---|---|
 | 目标平台 | Linux x86-64（ELF64 小端序 Go 1.18+ 二进制） |
 | 运行依赖 | 主脚本仅依赖 Python 3 标准库（`tools/gdb_verify.py` 另需 `gdb`，`tools/mitm_capture.py` 另需 `mitmproxy`） |
-| 当前 `main` | 面向 `antigravity-cli` `1.5.19+` 的 `store.(*Store).AutoCompactWindow` 单一指令布局（`settings-window` 自动兼容 `rel8`/`rel32` 上游兜底跳转）；通过符号与唯一结构匹配定位，不内置 SHA256 构建表或绝对地址表。若未来版本改变符号或结构，脚本会报错退出且不修改文件（不声称尚未发布的构建均已实测） |
-| 历史归档标签 | **`v1.5.28`** 为精简治理前的归档线（覆盖 `1.5.3`–`1.5.28` 多布局，并保留 `KNOWN_BUILDS`、`ANCHORS_BY_BUILD`、`self-test`、`install` 与 `default-clamp`，与当前 `main` 不等同）；**`v1.5.19`**、**`v1.5.18`** 为更早里程碑；**`v1.5.5`** 为 `1.5.1`–`1.5.5` 历史补丁线（不含 `acp-override`） |
+| 当前 `main` | 面向 `antigravity-cli` `1.5.19+` 的 `store.(*Store).AutoCompactWindow` 单一补丁形态（`settings-window` 自动兼容 `rel8`/`rel32` 上游兜底跳转与 `disp8`/`disp32` Store 指针装载；已实测 `1.5.19`–`1.5.30`）；通过符号与唯一结构匹配定位，不内置 SHA256 构建表或绝对地址表。若未来版本改变符号或结构，脚本会报错退出且不修改文件（不声称尚未发布的构建均已实测） |
+| 历史归档标签 | **`v1.5.29`** 为精简治理后的 `1.5.19`–`1.5.29` 归档线（`2.5.0`，单一补丁形态，仅支持 `settings-window` 的 `disp8` 装载）；**`v1.5.28`** 为精简治理前的归档线（覆盖 `1.5.3`–`1.5.28` 多布局，并保留 `KNOWN_BUILDS`、`ANCHORS_BY_BUILD`、`self-test`、`install` 与 `default-clamp`，与当前 `main` 不等同）；**`v1.5.19`**、**`v1.5.18`** 为更早里程碑；**`v1.5.5`** 为 `1.5.1`–`1.5.5` 历史补丁线（不含 `acp-override`） |
 
 ### 4.2 输出约定
 
-- **`patch` 与 `verify` 末行结论**（下文 `N` 表示实际逐字节发生变化的 `changed_bytes`，可能小于补丁替换指令的总跨度）：
+- **`patch` 与 `verify` 末行结论**（下文 `N` 表示实际逐字节发生变化的 `changed_bytes`，可能小于补丁替换指令的总跨度；`patch` 行中的 `K` 表示本次新应用的补丁数 `1`–`5`，全干净输入下为 `5`；`verify` 部分修补行中的 `K` 表示当前已修补数 `1`–`4`）：
 
 | 命令 / 场景 | 末行格式 |
 |---|---|
-| `patch` 成功 | `[+] patched <目标> (5 applied, N bytes)` |
+| `patch` 成功 | `[+] patched <目标> (K applied, N bytes)` |
 | `patch` 幂等重复执行 | `[=] unchanged <目标> (5 already present, nothing written)` |
-| `patch --dry-run` | `[+] dry run ok <目标> (5 would be applied, N bytes); no file written` |
+| `patch --dry-run` | `[+] dry run ok <目标> (K would be applied, N bytes); no file written` |
 | `patch` 位点失败（写至 `stderr`） | `[-] patch failed <目标>; binary not modified` |
 | `verify` 全部已修补 | `[+] verified: 5/5 patched` |
 | `verify` 完全未修补 | `[=] not patched: 0/5 present (run patch)` |

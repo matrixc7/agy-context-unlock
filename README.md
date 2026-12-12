@@ -60,7 +60,8 @@ sudo python3 ~/agy-context-unlock/agy_context_unlock.py restore --binary /usr/bi
 
 - **适用范围**：Linux x86-64 命令行版 `/usr/bin/agy`（不适用于桌面端 IDE），主脚本仅需 Python 3 标准库。
 - **`main` 与历史归档 Tag**：
-  - `main`：面向 `antigravity-cli` `1.5.19+` 的单一指令布局（支持 `settings-window` 上游兜底 `je` 的 `rel8`/`rel32` 编码）；未来上游版本若改变符号或指令结构，脚本会直接报错退出且不写入磁盘（不预设尚未发布的未来版本均已实测通过）。
+  - `main`：面向 `antigravity-cli` `1.5.19+` 的单一补丁形态（`settings-window` 兼容上游兜底 `je` 的 `rel8`/`rel32`，以及 Store 指针装载的 `disp8`/`disp32` 两种编码；已实测 `1.5.19`–`1.5.30`）；未来上游版本若改变符号或指令结构，脚本会直接报错退出且不写入磁盘（不预设尚未发布的未来版本均已实测通过）。
+  - `v1.5.29`：精简治理后的 `1.5.19`–`1.5.29` 归档版本（`2.5.0`，单一补丁形态，仅支持 `settings-window` 的 `disp8` 装载）。
   - `v1.5.28`：精简治理前的归档版本，保留 `1.5.3`–`1.5.28` 多布局、静态构建表、`self-test`、`install` 启动器与 `default-clamp`，与当前 `main` 不等同。
   - `v1.5.19`、`v1.5.18`、`v1.5.5`：更早阶段的历史归档标签。
 - 完整支持范围、历史标签对照与退出码见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#41-支持范围与版本归档策略)。

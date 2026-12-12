@@ -126,12 +126,17 @@ class TestFallbackTargetPreserved(unittest.TestCase):
         start, _end = u.func_bytes(fn)
         blob = bytes(u.data[start:start + (fn.end - fn.va)])
         site = off - start
-        pattern = unlock.SETTINGS_WINDOW_PATTERN
-        self.assertEqual(unlock.match_pattern(blob[site:site + len(pattern)], pattern), [0])
+        match = None
+        for pattern, mov_len in unlock.SETTINGS_WINDOW_PATTERNS:
+            if unlock.match_pattern(blob[site:site + len(pattern)], pattern) == [0]:
+                match = (pattern, mov_len)
+                break
+        self.assertIsNotNone(match, f"{CLEAN_BIN}: store-load layout not matched")
+        pattern, mov_len = match
         original = u._parse_test_then_jcc(blob, site + len(pattern))
         self.assertIsNotNone(original, f"{CLEAN_BIN}: upstream test/je not parseable")
         _orig_end, orig_target = original
-        je_start = unlock.SETTINGS_WINDOW_MOV_LEN + 5 + 3  # mov + call + test
+        je_start = mov_len + 5 + 3  # mov + call + test
         emitted = u._parse_jcc(new, je_start)
         self.assertIsNotNone(emitted, f"{CLEAN_BIN}: emitted je not parseable")
         _je_len, target_in_new = emitted
@@ -150,6 +155,41 @@ class TestParserUnits(unittest.TestCase):
         padded = bytes.fromhex("48 8b 8c 24 88 00 00 00 90 eb 7c")
         self.assertEqual(unlock.Unlocker._validate_exit_stub(plain, 0, "t"), len(plain))
         self.assertEqual(unlock.Unlocker._validate_exit_stub(padded, 0, "t"), len(padded))
+
+    def test_settings_window_store_load_accepts_disp8_and_disp32(self):
+        """The Store stack slot is disp8 on older builds and disp32 on newer ones."""
+        patch = next(p for p in unlock.PATCHES if p.key == "settings-window")
+        fn = unlock.GoFunc("store.(*Store).AutoCompactWindow", entryoff=0, va=0x1000, end=0x1200)
+        choice_fn = unlock.GoFunc("store.(*Store).ContextWindowChoice", entryoff=0x1000, va=0x2000, end=0x2100)
+        u = object.__new__(unlock.Unlocker)
+        u.symbols = mock.Mock()
+        u.symbols.find.return_value = choice_fn
+
+        samples = (
+            (bytes.fromhex("48 8b 54 24 78 48 8b 72 58"), 5, b"\x48\x8b\x44\x24"),          # disp8
+            (bytes.fromhex("48 8b 94 24 80 00 00 00 48 8b 72 58"), 8, b"\x48\x8b\x84\x24"),  # disp32
+        )
+        for sample, want_mov, want_prefix in samples:
+            with self.subTest(mov_len=want_mov):
+                hits = [mov for pattern, mov in unlock.SETTINGS_WINDOW_PATTERNS
+                        if unlock.match_pattern(sample, pattern) == [0]]
+                self.assertEqual(hits, [want_mov])
+
+                # Full round-trip: clean emit -> exact call/je targets -> patched recognition.
+                blob = sample + bytes.fromhex("48 85 f6 0f 84 80 00 00 00") + b"\x90" * 0x100
+                orig_target = len(sample) + 9 + 0x80
+                state, off, va, new = u._inspect_settings_window(patch, fn, 0x400, blob)
+                self.assertEqual((state, off, va), ("clean", 0x400, fn.va))
+                self.assertEqual(new[:4], want_prefix)
+                call_rel = int.from_bytes(new[want_mov + 1:want_mov + 5], "little", signed=True)
+                self.assertEqual(va + want_mov + 5 + call_rel, choice_fn.va)
+                emitted_je = u._parse_jcc(new, want_mov + 5 + 3)
+                self.assertIsNotNone(emitted_je)
+                self.assertEqual(emitted_je[1], orig_target)
+
+                patched_blob = new + blob[len(new):]
+                state2, off2, va2, new2 = u._inspect_settings_window(patch, fn, 0x400, patched_blob)
+                self.assertEqual((state2, off2, va2, new2), ("patched", 0x400, fn.va, new))
 
     def test_parse_jcc_accepts_rel8_and_rel32(self):
         short = bytes.fromhex("48 85 f6 74 1b")           # test %rsi,%rsi; je +0x1b

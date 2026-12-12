@@ -1,6 +1,6 @@
 # 二进制补丁与脚本实现详解（`agy_context_unlock.py`）
 
-> 本文档面向开发者与逆向工程读者，说明当前 `main`（`agy_context_unlock.py --version` 输出 `2.5.0`，面向 `antigravity-cli` `1.5.19+` 单一布局）的单文件结构、ELF64 与 Go `pclntab` 动态解析流程、5 处核心补丁的机器码前后对照与相对跳转计算。
+> 本文档面向开发者与逆向工程读者，说明当前 `main`（`agy_context_unlock.py --version` 输出 `2.6.0`，面向 `antigravity-cli` `1.5.19+` 单一补丁形态）的单文件结构、ELF64 与 Go `pclntab` 动态解析流程、5 处核心补丁的机器码前后对照与相对跳转计算。
 > - `1.5.18` 及更早版本的旧布局、静态地址表与演进记录请查阅历史 Git 标签 `v1.5.5`、`v1.5.18`、`v1.5.19` 与 `v1.5.28`。
 > - 全部 CLI 选项、单份备份语义、部署方式与退出码见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
 > - 面向新手的原理导读见 [《原理与使用指南》](overview-and-guide.md)；`1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
@@ -13,7 +13,7 @@
 
 - **ELF64 读取层（`Section`、`Segment`、`ELFFile`）**：校验 ELF64 小端序与 x86-64（`e_machine == 0x3E`），提供 `va_to_off(va, executable=False)`（按 section 优先、segment 次之映射；仅 `GoSymbols._plausible_base` 传入 `executable=True` 以过滤 `SHF_EXECINSTR` / `PF_X`，`Unlocker.func_bytes` 使用默认 `executable=False`）、反向 `off_to_va(off)`，以及扫描 `SHT_RELA` 提取 `R_X86_64_RELATIVE`（type `8`）重定位表。
 - **Go 符号解析层（`GoFunc`、`GoSymbols`）**：定位 Go 1.18+ `pclntab` 主函数表并构建函数名到 `[va, end)` 的索引。
-- **补丁规格与匹配辅助（`Patch`、`PatchResult`、`wildcard_pattern`、`match_pattern`、`SETTINGS_WINDOW_PATTERN`、`SETTINGS_WINDOW_MOV_LEN`）**：`Patch` 为冻结数据类，仅包含 `key`、`symbol`、`description` 与单一显式定位函数引用 `inspect`，不保存示意占位字节。
+- **补丁规格与匹配辅助（`Patch`、`PatchResult`、`wildcard_pattern`、`match_pattern`、`SETTINGS_WINDOW_PATTERNS`）**：`Patch` 为冻结数据类，仅包含 `key`、`symbol`、`description` 与单一显式定位函数引用 `inspect`，不保存示意占位字节。
 - **核心修补器与注册表（`Unlocker`、`PATCHES`）**：`Unlocker` 提供 5 个同签名的定位器方法（`_inspect_ui_selector`、`_inspect_store_gate`、`_inspect_settings_window`、`_inspect_model_gate`、`_inspect_acp_override`），统一返回 `(state, file_offset, va, resolved_new_bytes)`（`state` 为 `"clean"` 或 `"patched"`）；`inspect_patch(p)` 每次直接读取当前内存 `self.data` 的目标函数切片并调用 `p.inspect`（不做定位缓存）；`apply(p)` 仅修改内存 `bytearray` 并返回状态为 `"applied"` 或 `"already"` 的 `PatchResult`。`PATCHES` 在 `Unlocker` 定义后一次性声明并直接绑定这 5 个方法引用。
 - **CLI 命令与持久化原语**：`cmd_locate`、`cmd_patch`、`_ensure_backup`（单份备份）、`_atomic_write`（同目录临时文件 + `flush` + `fsync` + `chmod` + `os.replace`）、`cmd_verify`、`cmd_restore`、`PACMAN_HOOK_TEMPLATE`、`cmd_pacman_hook`、`build_parser` 与 `main`。
 
@@ -92,18 +92,24 @@ flowchart TD
     +0xa: 7c <rel8>            jl   <empty_return>
   ```
 
-### 补丁 3：`settings-window`（21 字节 `rel8` 或 25 字节 `rel32`，通配 + 动态跳转）
+### 补丁 3：`settings-window`（21–28 字节，通配 + 动态跳转）
 
 - **目标符号**：`store.(*Store).AutoCompactWindow`（返回 `(window string, source string)` 共 4 个字：`%rax/%rbx` 与 `%rcx/%rdi`）
 - **定位器**：`Unlocker._inspect_settings_window`
 - **匹配与生成规则**：
-  - 使用通配常量 `SETTINGS_WINDOW_PATTERN = wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??")`（保留栈槽与结构体字段两个通配字节，`SETTINGS_WINDOW_MOV_LEN = 5`），要求函数内恰好匹配 1 处（零命中或多命中均抛出 `BinaryError`）。
-  - 复制前 5 字节 `mov disp8(%rsp), %rdx`，清除 `ModRM.reg`（`mov[2] &= 0xC7`）改为加载到 `%rax`，并核对 `mov[3] == 0x24`（`(%rsp)` SIB 寻址）。
-  - 计算 `call store.(*Store).ContextWindowChoice` 的 32 位有符号相对位移并校验范围：`rel = choice_va - (site_va + SETTINGS_WINDOW_MOV_LEN + 5)`（当前即 `site_va + 10`）。
+  - 使用通配表 `SETTINGS_WINDOW_PATTERNS`，按版本匹配两种 Store 指针装载形态（其余指令相同），要求函数内合计恰好匹配 1 处（零命中或多命中均抛出 `BinaryError`）：
+
+    | 形态 | 模式（`??` 为通配） | `mov` 长度 | 适用版本 |
+    |---|---|---:|---|
+    | `disp8` | `48 8b 54 24 ?? 48 8b 72 ??` | 5 | `1.5.19`–`1.5.29` |
+    | `disp32` | `48 8b 94 24 ?? ?? ?? ?? 48 8b 72 ??` | 8 | `1.5.30+` |
+
+  - 复制匹配到的整条 `mov disp(%rsp), %rdx`，清除 `ModRM.reg`（`mov[2] &= 0xC7`）改为加载到 `%rax`，并核对 `mov[3] == 0x24`（`(%rsp)` SIB 寻址）。`disp8` 与 `disp32` 分别产出 `mov 0x78(%rsp),%rax` 与 `mov 0x80(%rsp),%rax`。
+  - 计算 `call store.(*Store).ContextWindowChoice` 的 32 位有符号相对位移并校验范围：`rel = choice_va - (site_va + mov_len + 5)`。
   - 通过 `_parse_test_then_jcc` 解析紧随匹配模式之后的 `test %r64, %r64; je <target_idx>`，同时兼容 `rel8`（`74 cb`，2 字节）与 `rel32`（`0f 84 cd`，6 字节，应对 `1.5.28+` 函数增长后的长跳转）。
-  - 调用 `_encode_jcc_near(target_idx - (i + je_off))` 以函数切片内相对偏移换算并选择最短可达 `je` 编码（`target_idx` 与 `i` 均为函数 `blob` 偏移，当前 `je_off = 5 + 5 + 3 = 13`）。
+  - 调用 `_encode_jcc_near(target_idx - (i + je_off))` 以函数切片内相对偏移换算并选择最短可达 `je` 编码（`target_idx` 与 `i` 均为函数 `blob` 偏移，`je_off = mov_len + 5 + 3`）。
   - 末尾写入 `31 c9 31 ff c9 c3`（清零第二字符串返回寄存器 `%ecx`/`%edi` 后 `leave; ret`），并校验注入序列既不覆盖原上游跳转目标（`i < target_idx < i + len(new_bytes)`），也不越过函数末尾（`i + len(new_bytes) > len(blob)`）。
-- **指令对比**（以 `0x78` / `0x58` 为示意位移）：
+- **指令对比**（`disp8` / `0x78` 示意；`1.5.30+` 的 `disp32` 形态首条为 `48 8b 94 24 80 00 00 00`，其余相同）：
   ```text
   修改前:
     +0x0: 48 8b 54 24 78       mov  0x78(%rsp), %rdx        # Store 指针
@@ -111,8 +117,8 @@ flowchart TD
     +0x9: 48 85 f6             test %rsi, %rsi
     +0xc: 74 <r8> / 0f 84 <r32> je  <upstream_fallback>     # 上游默认兜底（含 512K）
 
-  修改后（21B 或 25B）:
-    +0x0: 48 8b 44 24 78       mov  0x78(%rsp), %rax
+  修改后（disp8：21B 或 25B；disp32：24B 或 28B）:
+    +0x0: 48 8b 44 24 78       mov  0x78(%rsp), %rax        # disp32 时为 48 8b 84 24 80 00 00 00
     +0x5: e8 <rel32>           call store.(*Store).ContextWindowChoice
     +0xa: 48 85 db             test %rbx, %rbx              # settings.json 是否含预设
     +0xd: 74 <r8> / 0f 84 <r32> je  <upstream_fallback>     # 无预设则跳回原上游目标
@@ -120,7 +126,7 @@ flowchart TD
     ... : 31 ff                xor  %edi, %edi              # 清零 source.len
     ... : c9 c3                leave; ret
   ```
-- **已修补态识别**：`_find_settings_window_patched` 扫描 `48 8b 44 24 ?? e8 <rel32 -> ContextWindowChoice>` 后接 `test %r64, %r64; je (rel8|rel32)` 与 `31 c9 31 ff c9 c3`；多命中时同样抛出 `BinaryError`。
+- **已修补态识别**：`_find_settings_window_patched` 扫描 `48 8b 44 24`（`disp8`）或 `48 8b 84 24`（`disp32`）开头的 `mov disp(%rsp),%rax; e8 <rel32 -> ContextWindowChoice>`，后接 `test %r64, %r64; je (rel8|rel32)` 与 `31 c9 31 ff c9 c3`；多命中时同样抛出 `BinaryError`。
 
 ### 补丁 4：`model-gate`（4 字节，实际改 1 字节，符号锚定）
 
@@ -171,4 +177,4 @@ flowchart TD
 
 ## 5. 命令行用法与验证入口
 
-全部 5 个子命令参数、单份备份与原子恢复语义、Pacman Hook 部署方式、GDB / 在线 / `mitmproxy` 验证工具及退出码契约均集中维护于 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)，历史版本的实测数据与 GDB 寄存器记录留存于对应归档标签（`v1.5.5`、`v1.5.18`、`v1.5.19`、`v1.5.28`）。
+全部 5 个子命令参数、单份备份与原子恢复语义、Pacman Hook 部署方式、GDB / 在线 / `mitmproxy` 验证工具及退出码契约均集中维护于 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)，历史版本的实测数据与 GDB 寄存器记录留存于对应归档标签（`v1.5.5`、`v1.5.18`、`v1.5.19`、`v1.5.28`、`v1.5.29`）。

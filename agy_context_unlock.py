@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-PROJECT_VERSION = "2.5.0"
+PROJECT_VERSION = "2.6.0"
 
 SHF_EXECINSTR = 0x4
 PF_X = 0x1
@@ -393,9 +393,13 @@ def match_pattern(blob: bytes, pattern: Tuple[Optional[int], ...], start: int = 
 
 
 # 1.5.19+ fallback branch in store.(*Store).AutoCompactWindow:
-#   mov 0x78(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
-SETTINGS_WINDOW_PATTERN = wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??")
-SETTINGS_WINDOW_MOV_LEN = 5  # byte length of `mov disp8(%rsp),%rdx`
+#   mov disp(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
+# The Store stack slot needs disp8 (0x78) on 1.5.19..1.5.29 and disp32 (0x80)
+# from 1.5.30; otherwise the instruction shape is identical.
+SETTINGS_WINDOW_PATTERNS: Tuple[Tuple[Tuple[Optional[int], ...], int], ...] = (
+    (wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??"), 5),                 # disp8
+    (wildcard_pattern("48 8b 94 24 ?? ?? ?? ?? 48 8b 72 ??"), 8),        # disp32
+)
 
 
 @dataclass
@@ -621,12 +625,19 @@ class Unlocker:
         suffix = bytes.fromhex("31 c9 31 ff c9 c3")
         hits: List[Tuple[int, int]] = []
         for i in range(0, max(0, len(blob) - 20)):
-            if blob[i:i + 4] != b"\x48\x8b\x44\x24" or blob[i + 5] != 0xE8:
+            if blob[i:i + 4] == b"\x48\x8b\x44\x24":  # mov disp8(%rsp),%rax
+                mov_len = 5
+            elif blob[i:i + 4] == b"\x48\x8b\x84\x24":  # mov disp32(%rsp),%rax
+                mov_len = 8
+            else:
                 continue
-            rel = struct.unpack_from("<i", blob, i + 6)[0]
-            if fn.va + i + 10 + rel != choice_va:
+            call_idx = i + mov_len
+            if call_idx + 5 > len(blob) or blob[call_idx] != 0xE8:
                 continue
-            parsed = self._parse_test_then_jcc(blob, i + 10)
+            rel = struct.unpack_from("<i", blob, call_idx + 1)[0]
+            if fn.va + call_idx + 5 + rel != choice_va:
+                continue
+            parsed = self._parse_test_then_jcc(blob, call_idx + 5)
             if parsed is not None:
                 jcc_end, _target = parsed
                 if blob[jcc_end:jcc_end + len(suffix)] == suffix:
@@ -641,23 +652,26 @@ class Unlocker:
             idx, size = patched
             return "patched", start + idx, fn.va + idx, bytes(blob[idx:idx + size])
 
-        matches = match_pattern(blob, SETTINGS_WINDOW_PATTERN)
+        matches: List[Tuple[Tuple[Optional[int], ...], int, int]] = []
+        for pattern, mov_len in SETTINGS_WINDOW_PATTERNS:
+            for i in match_pattern(blob, pattern):
+                matches.append((pattern, mov_len, i))
         if not matches:
             raise BinaryError(
                 f"settings-window: expected bytes not found in {short_symbol(fn.name)}"
             )
         if len(matches) > 1:
-            where = ", ".join(f"+0x{i:x}" for i in matches)
+            where = ", ".join(f"+0x{i:x}" for _p, _m, i in matches)
             raise BinaryError(f"settings-window: ambiguous fallback branch in {short_symbol(fn.name)}: {where}")
-        i = matches[0]
+        pattern, mov_len, i = matches[0]
 
         choice_fn = self.symbols.find("store.(*Store).ContextWindowChoice")
         site_va = fn.va + i
-        mov = bytearray(blob[i:i + SETTINGS_WINDOW_MOV_LEN])
+        mov = bytearray(blob[i:i + mov_len])
         mov[2] &= 0xC7  # clear the ModRM.reg field -> %rax (first return register)
         if mov[3] != 0x24:
             raise BinaryError(f"settings-window: unexpected addressing mode in {short_symbol(fn.name)} ({bytes(mov).hex()})")
-        rel = choice_fn.va - (site_va + SETTINGS_WINDOW_MOV_LEN + 5)
+        rel = choice_fn.va - (site_va + mov_len + 5)
         if not (-1 << 31 <= rel < 1 << 31):
             raise BinaryError(f"settings-window: ContextWindowChoice out of rel32 range ({rel:#x})")
         new_bytes = bytes(mov) + b"\xe8" + struct.pack("<i", rel)
@@ -665,7 +679,7 @@ class Unlocker:
         # Keep the upstream default (512K for gemini_api_key providers): if
         # settings.json has no preset, jump to the branch the original `je`
         # skipped to (rel8 or rel32 depending on distance).
-        parsed = self._parse_test_then_jcc(blob, i + len(SETTINGS_WINDOW_PATTERN))
+        parsed = self._parse_test_then_jcc(blob, i + len(pattern))
         if parsed is None:
             raise BinaryError(
                 f"settings-window: expected `test %r,%r; je` after the fallback branch "
