@@ -1,6 +1,6 @@
 # CLI 命令参考、安全机制与支持契约
 
-> 本文档是当前 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`）的唯一操作参考，收录全部 5 个子命令及选项、`1.6.0+` 交互式与无头 ACP 窗口配置步骤、原地修补与 Pacman Hook 部署方式、辅助验证工具、安全边界、退出码契约与故障排查。
+> 本文档对应归档定格态 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`）的完整操作参考。自 `antigravity-cli` `1.6.0` 起，上游已原生支持交互式与无头 ACP 环境变量覆盖，常规使用不再需要修补 `/usr/bin/agy`；本文档收录 `1.6.0+` 零补丁窗口配置步骤、从旧补丁还原与移除 Hook 的方法、仍适用于无补丁 `1.6.0` 的辅助验证工具，以及 5 个子命令选项、安全边界、退出码契约与故障排查。
 > - 原理导读、原生覆盖链路与历史双通道实验见 [《原理与使用指南》](overview-and-guide.md)。
 > - ELF64 / Go `pclntab` 解析与 2 处核心补丁汇编细节见 [《二进制补丁与脚本实现详解》](binary-patch-internals.md)。
 > - `1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
@@ -41,25 +41,27 @@
 
 ### 1.3 窗口配置方式（交互式与 ACP 无头模式）
 
-`antigravity-cli` `1.6.0+` 的阈值覆盖入口是上游原生环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。`settings.json` 的 `contextWindow` 字段与 `/model` 的 Context 档位已被上游移除；`1.5.x` 用法见归档标签 [`v1.5.30`](https://github.com/MatrixC7/agy-context-unlock/tree/v1.5.30)。
+`antigravity-cli` `1.6.0+` 的阈值覆盖入口是上游原生环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，在交互式与无头 ACP 正常模型目录下均**无需二进制补丁**即可生效。`settings.json` 的 `contextWindow` 字段与 `/model` 的 Context 档位已被上游移除；`1.5.x` 用法见归档标签 [`v1.5.30`](https://github.com/MatrixC7/agy-context-unlock/tree/v1.5.30)。
 
-- **取值格式**：整数 token 数（如 `900000`）、`K`/`M` 简写（如 `900K`、`0.5M`，`K`/`M` 须大写）或模型窗口百分比（如 `80%`）。未设置或格式无效时保持上游默认行为（`1.6.0` 实测 Google OAuth 模型为 `512K` server default）。
+- **取值格式**：整数 token 数（如 `900000`）、`K`/`M` 简写（如 `900K`、`0.5M`，原生解析器同时接受大小写 `K`/`k`/`M`/`m`）或模型窗口百分比（如 `80%`、`85%`）。未设置、格式无效，或绝对数值大于当前模型目录声明的 `MaxTokens`（`MaxTokens > 0` 时上游会直接忽略覆盖而非向下钳位）时，保持上游默认行为（`1.6.0` 实测 Google OAuth 模型为 `512K` server default）。若平时会切换较小窗口模型，可使用百分比格式避免被忽略。
 - **交互式 CLI（`agy` / `agy -p`）**：
   - 在 Shell 启动文件（`~/.zshrc`、`~/.bashrc`、`~/.profile`）或 `~/.config/environment.d/*.conf` 中导出：
     ```bash
     export AGY_CLI_AUTO_COMPACT_OVERRIDE=900K
     ```
   - 启动 `agy` 后，`/context` 会显示 `Auto-compact at 900.0k tokens (overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=900K)`，`/model` 会显示 `Context overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=900K (900000)`。
-  - 无需二进制补丁即可生效（OAuth 原生模型）；`model-gate` 补丁用于企业网关 / 自定义模型（`SelectedModelOverride` 非空时强制写入 `CheckpointConfig.MaxTokenLimit`）。
+  - 交互式路径下 `ConversationModel` 与 `SelectedModelOverride` 指针恒等，无论 Google OAuth 原生模型还是企业网关 / 自定义模型均直接通过 `proto.Equal` 写入 `CheckpointConfig.MaxTokenLimit`，**无需任何二进制补丁**。
 - **无头 ACP 模式（`agy acp`，如 Kettu）**：
-  - ACP 宿主进程不会继承交互式 Shell 的 `~/.zshrc` / `~/.bashrc`，`settings.json` 也不参与 ACP 阈值解析；必须在 **ACP 宿主 / Kettu 的用户环境** 中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或写入 `~/.config/environment.d/*.conf`）。
+  - ACP 宿主进程不会继承交互式 Shell 的 `~/.zshrc` / `~/.bashrc`，`settings.json` 也不参与 ACP 阈值解析；必须在 **ACP 宿主 / Kettu 的用户环境** 中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或百分比如 `85%`，亦可写入 `~/.config/environment.d/*.conf`）。
   - 在 Kettu 中点击 **设置 → Harness → 重新加载环境**（或重启 Kettu），将环境变量载入运行环境。
-  - 在 **设置 → Harness → Google Antigravity** 中确认 **程序** 指向 `/usr/bin/agy`，并留意 **自动更新** 不会切换到 ACP Registry 的未修补副本。
+  - 在 **设置 → Harness → Google Antigravity** 中确认 **程序** 指向 `/usr/bin/agy`。
   - **新开一个 Google Antigravity 会话**，使 Kettu 以更新后的环境拉起 `agy acp` 子进程。
-  - `1.6.0` 在 `prepareTurnRequest` 中按回合原生解析该变量；`acp-override` 补丁在 `buildCascadeConfigInternal` 的 `ServerBackend.ContextWindow()` 为空时兜底读取 `AutoCompactOverrideSpec()`。
+  - `1.6.0` 在 `acpLanguageServer.SendUserCascadeMessage` → `prepareTurnRequest` → `autoCompactOverrideLimit` 中按回合原生解析该变量并直接合并写入 `CheckpointConfig.MaxTokenLimit`（不经过 `proto.Equal`），正常模型目录下同样**无需二进制补丁**。仅在模型目录未就绪（`currentModel` 返回 `false`）时原生路径会跳过覆盖；仓库保留的 `acp-override` 补丁仅作该边缘情况下的兜底参考（且只解析整数与大写 `K`）。
 - **优先级与默认值**：环境变量 > 服务端默认阈值（`1.6.0` 实测 `512K`）；物理目录窗口为 `1M`，最终生效仍受 `min(设定值, MaxTokens - MaxOutputTokens)` 钳位。`settings.json` 中残留的 `contextWindow` 会被 `1.6.0+` 按未知字段忽略。
 
 ### 1.4 部署方式一：原地修补与单份备份语义
+
+> `antigravity-cli` `1.6.0+` 常规场景已不再需要二进制修补；若此前修补过 `/usr/bin/agy`，请直接按 [第 1.6 节](#16-还原与移除-hook) 还原无补丁原版。以下说明仅用于查阅既有 `patch` / 备份语义或在极窄边缘场景下使用。
 
 ```bash
 git clone https://github.com/MatrixC7/agy-context-unlock.git ~/agy-context-unlock
@@ -208,7 +210,7 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
 |---|---|
 | 目标平台 | Linux x86-64（ELF64 小端序 Go 1.18+ 二进制） |
 | 运行依赖 | 主脚本仅依赖 Python 3 标准库（`tools/gdb_verify.py` 另需 `gdb`，`tools/mitm_capture.py` 另需 `mitmproxy`） |
-| 当前 `main` | 面向 `antigravity-cli` `1.6.0+` 的 2 补丁形态（`model-gate` + `acp-override`；已实测 `1.6.0`）；通过符号与唯一结构匹配定位，不内置 SHA256 构建表或绝对地址表。若目标仍为 `1.5.x` 旧布局（含 `ContextWindowChoice`）或未来版本改变符号/结构，脚本会报错退出且不修改文件（不声称尚未发布的构建均已实测） |
+| 当前 `main` | 归档定格态（`2.7.0`，面向 `antigravity-cli` `1.6.0+`）：`1.6.0+` 已原生支持交互式与 ACP 环境变量覆盖，常规使用无需补丁；脚本保留 `model-gate` + `acp-override` 2 处边缘兜底补丁（已实测 `1.6.0`），通过符号与唯一结构匹配定位，不内置 SHA256 构建表或绝对地址表。若目标仍为 `1.5.x` 旧布局（含 `ContextWindowChoice`）或未来版本改变符号/结构，脚本会报错退出且不修改文件（不声称尚未发布的构建均已实测） |
 | 历史归档标签 | **`v1.5.30`** 为 `1.5.x` 最终归档线（`2.6.0`，5 补丁：`ui-selector` / `store-gate` / `settings-window` / `model-gate` / `acp-override`，覆盖 `settings.json contextWindow` 与 `/model` Context 档位；已实测 `1.5.19`–`1.5.30`）；**`v1.5.29`** 为精简治理后的 `1.5.19`–`1.5.29` 归档线（`2.5.0`，`settings-window` 仅支持 `disp8` 装载）；**`v1.5.28`** 为精简治理前的归档线（覆盖 `1.5.3`–`1.5.28` 多布局，并保留 `KNOWN_BUILDS`、`ANCHORS_BY_BUILD`、`self-test`、`install` 与 `default-clamp`）；**`v1.5.19`**、**`v1.5.18`** 为更早里程碑；**`v1.5.5`** 为 `1.5.1`–`1.5.5` 历史补丁线（不含 `acp-override`） |
 
 ### 4.2 输出约定
@@ -249,16 +251,15 @@ python3 -B -m unittest discover -s ~/agy-context-unlock/tests -v
   - 处理：升级到 `antigravity-cli` `1.6.0+` 并使用原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE`；若需继续使用 `1.5.x`，请检出标签 `v1.5.30` 的脚本。
 - **`patch` 报错位点未命中（退出码 `3`，如 `model-gate` / `acp-override` 找不到符号或指令失配）**
   - 原因：未来新版 `agy` 调整了 `buildCascadeConfigInternal` 的目标符号或指令布局。
-  - 处理：目标文件未被修改。请先运行 `python3 agy_context_unlock.py locate --binary /usr/bin/agy` 留存输出并反馈 Issue；在修复前可临时使用原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（OAuth 模型无需补丁即可生效）。
+  - 处理：目标文件未被修改。`1.6.0+` 常规场景已无需二进制补丁，直接设置原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或百分比）即可生效；如需排查可运行 `python3 agy_context_unlock.py locate --binary /usr/bin/agy` 留存输出。
 - **设置了 `settings.json` 的 `contextWindow` 但 `/context` 仍显示 512K**
   - 原因：`1.6.0+` 上游已移除该字段，解析时按未知字段忽略。
   - 处理：改用 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（交互式与 ACP 宿主环境均需设置）；旧行为请使用标签 `v1.5.30`。
 - **`agy acp` / Kettu 中设置了 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 但未生效**
   - 排查要点：
     - 确认变量设置在 **ACP 宿主 / Kettu 的运行环境** 中（GUI 进程不继承 `~/.zshrc`），且已重载环境并新开会话。
-    - 确认变量值中的 `K`/`M` 为大写（如 `900K`、`0.5M` 或整数 `900000`）。
-    - 运行 `python3 agy_context_unlock.py verify --binary /usr/bin/agy`，确认 `acp-override` 状态为 `PATCHED`；企业网关 / 自定义模型还需 `model-gate` 为 `PATCHED`。
-    - 确认 Kettu 使用的是 `/usr/bin/agy` 而非自动下载的未修补副本；完整配置步骤见 [第 1.3 节](#13-窗口配置方式交互式与-acp-无头模式)。
+    - 确认变量格式合法（如 `900K`、`0.5M`、`85%` 或整数 `900000`），且绝对数值未超过当前会话模型目录声明的 `MaxTokens`（超限时上游会记录 `Ignoring AGY_CLI_AUTO_COMPACT_OVERRIDE=...` 并回退默认）。
+    - 确认会话模型目录已正常加载（目录缺失时上游 `autoCompactOverrideLimit` 会记录 `model catalog unavailable` 并跳过覆盖）；完整配置步骤见 [第 1.3 节](#13-窗口配置方式交互式与-acp-无头模式)。
 - **Pacman 升级后 Hook 未自动修补**
   - 原因：Hook 文件中的 `Exec` 行使用了 `~` 或 `$HOME`（`libalpm` 不展开），或仍包含已移除的旧参数。
   - 处理：按第 1.5 节使用 `pacman-hook --script-path <绝对路径> --write ...` 重新生成，并核对 `Exec` 行仅包含 `patch --binary /usr/bin/agy --in-place`。

@@ -1,6 +1,6 @@
 # 二进制补丁与脚本实现详解（`agy_context_unlock.py`）
 
-> 本文档面向开发者与逆向工程读者，说明当前 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`，面向 `antigravity-cli` `1.6.0+` 的 2 补丁形态）的单文件结构、ELF64 与 Go `pclntab` 动态解析流程、2 处核心补丁的机器码前后对照与相对跳转计算。
+> 本文档面向开发者与逆向工程读者，说明归档定格态 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`，面向 `antigravity-cli` `1.6.0+`）的单文件结构、ELF64 与 Go `pclntab` 动态解析流程、`1.6.0+` 原生环境变量覆盖控制流，以及脚本保留的 2 处边缘补丁机器码前后对照与相对跳转计算。自 `1.6.0` 起上游已在交互式与 ACP 两条路径原生打通环境变量覆盖，常规场景无需施加二进制补丁。
 > - `1.5.x` 的 5 补丁形态（`ui-selector` / `store-gate` / `settings-window` / `model-gate` / `acp-override`）及更早的静态地址表与演进记录请查阅历史 Git 标签 `v1.5.30`、`v1.5.29`、`v1.5.28`、`v1.5.19`、`v1.5.18` 与 `v1.5.5`。
 > - 全部 CLI 选项、单份备份语义、部署方式与退出码见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
 > - 面向新手的原理导读见 [《原理与使用指南》](overview-and-guide.md)；`1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
@@ -47,14 +47,16 @@ flowchart TD
 `antigravity-cli` `1.6.0` 起，上下文阈值覆盖由上游原生环境变量承担，`settings.json` 的 `contextWindow`、`/model` Context 档位与 `AutoCompactWindow` 白名单门禁均已移除（流程图与使用口径见 [《原理与使用指南》第 1.3 节](overview-and-guide.md)）：
 
 - `store.AutoCompactOverrideSpec()` 读取并 `TrimSpace` 环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。
-- `store.AutoCompactOverride(effectiveModelTokens)` 将整数、`K`/`M` 简写或百分比解析为 token 数（如 `900K` → `900000`）。
-- `store.(*Store).AutoCompactWindow()` 在环境变量非空时返回 `(window, source)`；未设置时回退到服务端默认阈值（`1.6.0` 实测 `512K`）。
-- 交互式路径经 `store.(*Manager).syncContextWindow` → `ServerBackend.SetContextWindow` 进入 `buildCascadeConfigInternal`；ACP 路径在 `server.(*Server).prepareTurnRequest` 中通过 `autoCompactOverrideLimit` 按回合应用。
-- 本工具的 2 处补丁分别处理 `buildCascadeConfigInternal` 中的两个边界：`model-gate` 取消 `SelectedModelOverride` 的 `proto.Equal` 门禁（企业网关 / 自定义模型需要），`acp-override` 在 `ServerBackend.ContextWindow()` 为空时兜底读取环境变量（无头 ACP）。
+- `store.AutoCompactOverride(maxTokens)` 调用 `store.parseOverrideTokens`（接受整数与大小写 `K`/`k`/`M`/`m`）或百分比分支（`%`）解析出 token 数并格式化为十进制字符串；当 `maxTokens > 0` 且绝对值大于 `maxTokens` 时返回空串（放弃覆盖并回退默认），当 `maxTokens <= 0` 时对绝对值跳过上限校验。
+- `store.(*Store).AutoCompactWindow()` 在环境变量有效时返回 `(window, source)`；未设置时回退到服务端默认阈值（`1.6.0` 实测 `512K`）。
+- **交互式路径**：经 `store.(*Manager).syncContextWindow` → `ServerBackend.SetContextWindow` 进入 `buildCascadeConfigInternal`；由于交互式路径不调用 `SetConversationModel`，`ConversationModel(convID)` 恒回退返回 `sb.selectedModelOverride`，使 `proto.Equal(ConversationModel, GetSelectedModelOverride)` 对 Google OAuth 与企业网关 / 自定义模型均直接为真，原生写入 `CheckpointConfig.MaxTokenLimit`。
+- **无头 ACP 路径**：`server.bootBackend` 为 `acpLanguageServer.SendUserCascadeMessage` 挂载 `prepareTurnRequest` 钩子，每回合通过 `autoCompactOverrideLimit` 解析该环境变量并经 `server.mergeTurnOverlay` 直接合并进 `req.CascadeConfig.CheckpointConfig.MaxTokenLimit`（不经过 `proto.Equal`）。
+- **下游优先级与钳位**：`config.augmentConversationalConfigWithExperiment` 先生成服务端默认/实验策略（`512K`），末尾再经 `config.MergeCascadeConfigsWithOverwrites` 将用户传入的 `CascadeConfig` 覆写在其上，最后由 `utils.ClampCheckpointConfigForModelInfo` 按 `min(设定值, MaxTokens - MaxOutputTokens)` 钳位。
+- 因此，在 `1.6.0+` 正常使用中已不需要二进制补丁；脚本保留的 2 处补丁仅覆盖极窄边缘分支：`model-gate` 取消 `buildCascadeConfigInternal` 中 `ConversationModel` 与 `SelectedModelOverride` 不一致时的 `proto.Equal` 门禁，`acp-override` 在 ACP 模型目录缺失导致 `autoCompactOverrideLimit` 返回 `0` 时从 `ServerBackend.ContextWindow()` 为空分支兜底读取环境变量（仅支持整数与大写 `K`）。
 
 ---
 
-## 4. 两处核心补丁逐项详解（`1.6.0+`）
+## 4. 保留的两处边缘补丁逐项详解（`1.6.0+`）
 
 > 下文指令偏移（如 `+0x0`、`+0x5`）均为相对补丁位点的示意偏移，并非特定版本的绝对虚拟地址。`patch` 输出的修改字节数（`changed_bytes`）按替换前后实际不等的字节逐个统计，可能小于补丁跨度。
 
@@ -62,7 +64,7 @@ flowchart TD
 
 - **目标符号**：`backend.(*ServerBackend).buildCascadeConfigInternal`
 - **定位器**：`Unlocker._inspect_model_gate`
-- **作用**：OAuth 原生模型在 `proto.Equal` 返回真时本就会写入 `CheckpointConfig.MaxTokenLimit`；企业网关 / 自定义模型的 `SelectedModelOverride` 非空时 `proto.Equal` 返回假，上游会跳过写入。本补丁把条件跳转改为无条件跳转。
+- **作用与适用边界**：`1.6.0` 中该处 `proto.Equal` 比较的是 `ConversationModel(convID)` 与 `GetSelectedModelOverride()`（已不再与早期硬编码模型常量比较）。交互式路径两者指针恒等，ACP 正常回合则由 `prepareTurnRequest` 直接合并而不经过此门禁；因此常规场景无需此补丁。本补丁把条件跳转改为无条件跳转，仅在 `buildCascadeConfigInternal` 收到与 `SelectedModelOverride` 不同的会话模型时仍强制写入 `CheckpointConfig.MaxTokenLimit`。
 - **锚定与校验**：通过 `_find_unique_call` 定位函数内唯一的 `call proto.Equal`，要求其后紧跟 `test %al, %al`（`84 c0`）与 `jne`（`75`）或 `jmp`（`eb`），并由 `_validate_exit_stub` 校验紧随其后的退出桩为 `mov disp8|disp32(%rsp), %rcx`、零或多个 `nop` 填充、`jmp rel8|rel32`，且跳转位移与退出桩长度严格相等。
 - **指令对比**：
   ```text

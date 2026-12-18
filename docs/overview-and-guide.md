@@ -1,6 +1,6 @@
 # 原理与使用指南：`antigravity-cli`（`agy`）的上下文压缩机制与解锁方案
 
-> **版本与证据说明**：本文档对应当前 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`，面向 `antigravity-cli` `1.6.0+` 的 2 补丁形态）。`1.5.x` 的 5 补丁形态、`settings.json contextWindow` 与 `/model` Context 档位已归档于 Git 标签 `v1.5.30`。第 1.2、1.4 与第 2 节中的逐轮 Token 数值、模型目录容量与双通道对照数据均来自 `1.5.1` 历史实测样本（未随每次上游版本重新跑网复测，不声称未来版本的服务端默认策略保持不变）；`1.6.0` 的默认阈值（`512K`）、目录容量（`1M`）与原生环境变量覆盖为 `2026-12-18` 本机 TUI 实测结果。
+> **版本与归档说明**：本项目已归档；本文档对应归档定格态 `main`（`agy_context_unlock.py --version` 输出 `2.7.0`，面向 `antigravity-cli` `1.6.0+`）。自 `1.6.0` 起，上游已原生支持在交互式与无头 ACP 模式下通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 覆盖自动压缩阈值，日常使用不再需要任何二进制补丁。`1.5.x` 的 5 补丁形态、`settings.json contextWindow` 与 `/model` Context 档位已归档于 Git 标签 `v1.5.30`。第 1.2、1.4 与第 2 节中的逐轮 Token 数值、模型目录容量与双通道对照数据均来自 `1.5.1` 历史实测样本（未随每次上游版本重新跑网复测，不声称未来版本的服务端默认策略保持不变）；`1.6.0` 的默认阈值（`512K`）、目录容量（`1M`）与原生覆盖链路为 `2026-12-18` 本机 TUI 实测与干净二进制反汇编核实结果。
 > - 全部 5 个子命令选项、Kettu 完整配置、部署与退出码见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
 > - ELF64 / Go `pclntab` 解析与 2 处核心补丁汇编细节见 [《二进制补丁与脚本实现详解》](binary-patch-internals.md)。
 > - `1.5.1` 历史取证报告（原样归档）见 [《Google OAuth 原生通道技术报告》](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》](mechanism-enterprise-gateway.md)。
@@ -40,23 +40,25 @@
 
 ```mermaid
 flowchart TD
-    Env["环境变量 AGY_CLI_AUTO_COMPACT_OVERRIDE（900000 / 900K / 0.5M / 80%）"] --> Spec["store.AutoCompactOverrideSpec()（TrimSpace）"]
-    Spec --> Override["store.AutoCompactOverride(effectiveModelTokens)"]
-    Override -->|"解析为 token 数（如 900K -> 900000）"| ACW["store.(*Store).AutoCompactWindow() 返回 (window, source)"]
-    Override -->|"未设置/格式无效"| Default["服务端默认阈值（1.6.0 实测 512K server default）"]
-    ACW --> Sync["store.(*Manager).syncContextWindow -> ServerBackend.SetContextWindow"]
+    Env["环境变量 AGY_CLI_AUTO_COMPACT_OVERRIDE（整数 / K / M / %）"] --> Spec["store.AutoCompactOverrideSpec()（TrimSpace）"]
+    Spec --> Override["store.AutoCompactOverride(maxTokens)"]
+    Override -->|"未设置 / 非法 / 超过 maxTokens"| Default["回退服务端默认阈值（1.6.0 实测 512K server default）"]
+    Override -->|"交互式：store.(*Store).AutoCompactWindow()"| Sync["syncContextWindow -> ServerBackend.SetContextWindow"]
     Sync --> Build["backend.(*ServerBackend).buildCascadeConfigInternal"]
-    Build --> GetCW["ServerBackend.ContextWindow()"]
-    GetCW -->|"非空（交互式已同步）"| Limit["backend.ContextWindow.MaxTokenLimit()"]
-    GetCW -->|"空串（无头 ACP 等）"| Acp["补丁 acp-override -> store.AutoCompactOverrideSpec()"]
-    Acp --> Limit
-    Limit --> Gate["proto.Equal 校验：补丁 model-gate 改为无条件跳转"]
-    Gate --> Write["写入 CheckpointConfig.MaxTokenLimit（+0xc）"]
+    Build --> Gate["proto.Equal(ConversationModel, SelectedModelOverride)：交互式指针恒等直接放行"]
+    Gate --> Write["写入 CascadeConfig.CheckpointConfig.MaxTokenLimit（+0xc）"]
+    Override -->|"无头 ACP：acpLanguageServer.SendUserCascadeMessage"| Prep["prepareTurnRequest -> autoCompactOverrideLimit"]
+    Prep --> Overlay["mergeTurnOverlay 直接合并 MaxTokenLimit（不经 proto.Equal）"]
+    Write --> Merge["augmentConversationalConfigWithExperiment：用户配置覆写服务端 512K 默认"]
+    Overlay --> Merge
+    Merge --> Clamp["ClampCheckpointConfigForModelInfo：min(设定值, MaxTokens - MaxOutputTokens)"]
 ```
 
-- **交互式 CLI（`agy` / `agy -p`）**：设置环境变量即可；`/context` 与 `/model` 会显示覆盖值（`overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`）。OAuth 原生模型在环境变量生效时，`proto.Equal` 门禁本身就会放行，**无需任何二进制补丁**。
-- **企业网关 / 自定义模型**：这类模型的 `SelectedModelOverride` 非空，上游 `proto.Equal` 校验会跳过写入 `CheckpointConfig.MaxTokenLimit`；`model-gate` 补丁将其改为无条件跳转，使环境变量解析出的阈值真正落到 Checkpoint 配置。
-- **无头 ACP（`agy acp`，如 Kettu）**：`1.6.0` 在 `server.(*Server).prepareTurnRequest` 中通过 `autoCompactOverrideLimit` 按回合原生解析该环境变量；`acp-override` 补丁额外在 `buildCascadeConfigInternal` 的 `ServerBackend.ContextWindow()` 为空时兜底调用 `AutoCompactOverrideSpec()`，两者都要求 ACP 宿主进程环境里带有该变量。
+- **交互式 CLI（`agy` / `agy -p`）**：设置环境变量即可；`/context` 与 `/model` 会直接显示覆盖值（`overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`）。经反汇编核实，交互式路径从不写入 `conversationModels` 映射，`ConversationModel(convID)` 恒回退返回 `sb.selectedModelOverride`，因此 `proto.Equal` 两侧为同一指针（包括二者同为 `nil` 时也经 `ifaceeq` 返回 `true`），无论 Google OAuth 原生模型还是企业网关 / 自定义模型，**均无需任何二进制补丁**即可写入 `CheckpointConfig.MaxTokenLimit`。
+- **无头 ACP（`agy acp`，如 Kettu）**：`1.6.0` 在 `server.bootBackend` 中为 `acpLanguageServer.SendUserCascadeMessage` 挂载了 `prepareTurnRequest` 钩子，每回合调用 `autoCompactOverrideLimit` 按当前会话模型的 `MaxTokens` 解析该环境变量，并直接经 `mergeTurnOverlay` 合并进 `req.CascadeConfig.CheckpointConfig.MaxTokenLimit`（不经过 `proto.Equal`）。因此正常模型目录下**同样无需二进制补丁**；仓库保留的 `acp-override` 补丁仅在模型目录不可用（`currentModel` 失败）时作为极窄边缘兜底，且仅支持整数与大写 `K`。
+- **下游优先级与超限行为**：
+  - 在 `config.augmentConversationalConfigWithExperiment` 中，用户覆盖的 `CheckpointConfig.MaxTokenLimit` 会在末尾通过 `MergeCascadeConfigsWithOverwrites` 覆写在服务端默认/实验策略（`512K`）之上，随后仅受 `ClampCheckpointConfigForModelInfo` 的物理输出预留钳位。
+  - 在 `store.AutoCompactOverride` 中，若当前模型声明了 `maxTokens > 0` 且设定值大于 `maxTokens`（例如给 `512K` 模型传入 `900K`），上游会直接忽略覆盖并退回服务端默认阈值（而非向下钳位）；若日常会切换不同窗口大小的模型，改用百分比（如 `85%`）可避免被忽略。
 - **`settings.json` 的 `contextWindow`**：`1.6.0` 已从 `types.Settings` 中移除该字段，启动解析时按未知字段丢弃；`/model` 菜单也不再提供 Context 档位。需要旧行为请使用归档标签 [`v1.5.30`](https://github.com/MatrixC7/agy-context-unlock/tree/v1.5.30)。
 
 ### 1.4 不同模型家族与思考强度的官方 `maxOutputTokens` 差异
@@ -77,9 +79,10 @@ $$\text{最终生效预算} = \min\big(\text{用户设定值},\ \text{MaxTokens}
 
 外部宿主以 `agy acp` 无头模式拉起进程时，交互式 Shell 的 `~/.zshrc` / `~/.bashrc` 不会自动继承，`settings.json` 也不参与 ACP 阈值解析。因此：
 
-- 必须在 **ACP 宿主 / Kettu 的用户环境** 中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或写入 `~/.config/environment.d/*.conf` 后重载环境）。
-- `1.6.0` 在 `prepareTurnRequest` 中按回合原生解析该变量；`acp-override` 补丁则在 `buildCascadeConfigInternal` 中，当 `ServerBackend.ContextWindow()` 为空时调用 `AutoCompactOverrideSpec()` 兜底，并复用 `model-gate` 后的退出桩。
-- 环境变量未设置或解析结果为 `0` 时，保持上游默认行为（`512K` server default）。
+- 必须在 **ACP 宿主 / Kettu 的用户环境** 中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或百分比如 `85%`，亦可写入 `~/.config/environment.d/*.conf` 后重载环境）。
+- `1.6.0` 在 `acpLanguageServer.SendUserCascadeMessage` → `prepareTurnRequest` → `autoCompactOverrideLimit` 中按回合原生解析该变量并直接合并进 `req.CascadeConfig.CheckpointConfig.MaxTokenLimit`（不经 `proto.Equal`），正常模型目录下无需任何二进制补丁。
+- 仓库保留的 `acp-override` 补丁仅在模型目录未就绪（`currentModel` 返回 `false`）导致原生路径跳过覆盖时，在 `buildCascadeConfigInternal` 中作为边缘兜底读取 `AutoCompactOverrideSpec()`（且仅支持整数与大写 `K`）。
+- 环境变量未设置、格式无效或超过当前模型目录 `MaxTokens` 时，保持上游默认行为（`512K` server default）。
 - Kettu 的完整环境变量配置与重载步骤见 [《CLI 命令参考、安全机制与支持契约》第 1.3 节](cli-and-support-scope.md#13-窗口配置方式交互式与-acp-无头模式)。
 
 ---
@@ -95,7 +98,7 @@ $$\text{最终生效预算} = \min\big(\text{用户设定值},\ \text{MaxTokens}
 | **默认 `256,000` 来源（`1.5.1` 样本）** | 服务端实验策略值与本地兜底 | 客户端按自定义模型推导并经本地 `min(x, 256000)` 钳位 |
 | **主请求是否含上限字段** | 否 | 否（仅含 `contents`、`tools`、`generationConfig`、`systemInstruction`） |
 | **未修补压缩点（DB 估算）** | Argon / Flash：约 `356K`–`369K`（SSE 约 `248K`） | Argon / Flash：`355,610` / `355,586`；DeepSeek V4.1 Flash：`315,097` |
-| **当前（`1.6.0+`）配置方式** | 原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（无需补丁） | 原生环境变量 + `model-gate` 补丁 |
+| **当前（`1.6.0+`）配置方式** | 原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（无需补丁） | 原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（交互式与 ACP 正常目录下均无需补丁；若网关不下发 `maxTokens` 请按模型真实窗口手动限值） |
 
 - 企业网关下 Gemini（约 `355K`）与 DeepSeek（约 `315K`）的本地 DB 估算值差异源于分词密度与估算比例不同，样本中两者的 `maxctx` 均为 `256,000`。
 - 在 `1.5.1` 样本解锁 `"900K"` 后，原生 Argon / Flash 分别连续运行至本地 DB 估算 `840,522` 与 `869,213` tokens 且未触发自动压缩；网关自定义模型在 `gen_metadata` 中记录 `max_context_tokens = 900,000`。
