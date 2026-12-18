@@ -7,14 +7,15 @@ rows and reports the highest token count and every MAX_TOKEN_LIMIT checkpoint.
 
 Only numeric metadata is read; conversation text is never printed.
 
-Example (patched binary, native Gemini Flash):
-    python3 verify_live.py --binary /path/to/agy.patched \
-        --model "Gemini 3.8 Flash (High)" --files 6 --window 900000 \
+Example (agy 1.6.0+ native override, no patch required for OAuth models):
+    python3 verify_live.py --binary /usr/bin/agy \
+        --model "Gemini 4 Neon (XHigh)" --files 6 --window 900000 \
         --proxy http://127.0.0.1:2080
 
-Negative control (unpatched binary; expected to compact near 256K):
+Negative control (unpatched binary, no override; expected to compact near the
+server default, 512K observed on 1.6.0):
     python3 verify_live.py --binary /usr/bin/agy --no-override \
-        --model "Gemini 3.8 Flash (High)" --files 4
+        --model "Gemini 4 Neon (XHigh)" --files 4
 """
 
 from __future__ import annotations
@@ -259,7 +260,7 @@ def summarize(rows: List[Dict[str, object]]) -> Dict[str, object]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default="/usr/bin/agy")
-    ap.add_argument("--model", default="Gemini 3.8 Flash (High)")
+    ap.add_argument("--model", default="Gemini 4 Neon (XHigh)")
     ap.add_argument("--mode", choices=["files", "stream"], default="files",
                     help="files: ask the agent to read filler files; stream: send N NDJSON user turns")
     ap.add_argument("--files", type=int, default=6, help="number of 400KB filler files (default 6 ~= 450K tokens)")

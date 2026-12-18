@@ -1,11 +1,13 @@
 # agy-context-unlock
 
-面向 Linux x86-64 版 `antigravity-cli`（`/usr/bin/agy`）的单文件零依赖本地上下文预算解锁工具。
+面向 Linux x86-64 版 `antigravity-cli`（`/usr/bin/agy`）的上下文窗口阈值兼容补丁工具。
 
-- 解除本地 `256K` 自动压缩门禁，适用于 Google OAuth 原生通道与企业网关自定义模型。
-- 恢复交互式 `/model` 菜单的 `[Tab] Context` 档位切换与 `settings.json` 持久化读取闭环。
-- 为无头模式 `agy acp`（如 **Kettu**）补充 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量兜底。
-- 仅依赖 Python 3 标准库，通过 Go `pclntab` 符号表与唯一指令结构动态定位 5 处核心补丁，内存全量校验通过后原子更新单份备份并写盘，任一位点失配即中止且不写入磁盘。
+- `antigravity-cli` `1.6.0` 起，上游已原生支持通过环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 指定自动压缩阈值（支持 `900000` / `900K` / `0.5M` / `80%`，对全部模型生效，并在 `agy acp` 中按回合生效）；未设置时仍按服务端默认阈值（实测 `512K`）自动压缩，物理目录窗口为 `1M`。
+- 1.6.0 同时移除了 `settings.json` 的 `contextWindow` 字段、`/model` 的 Context 档位与 `AutoCompactWindow` 中的单模型白名单门禁。旧的 5 处补丁线归档于 Git 标签 **`v1.5.30`**。
+- 当前 `main` 面向 `1.6.0+`，保留 2 处仍有意义的二进制补丁：
+  - `model-gate`：企业网关 / 自定义模型（`SelectedModelOverride` 非空）下强制写入 `CheckpointConfig.MaxTokenLimit`；
+  - `acp-override`：无头 `agy acp` 中 `ServerBackend.ContextWindow()` 为空时，回退读取 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。
+- 仅依赖 Python 3 标准库，通过 Go `pclntab` 符号表与唯一指令结构动态定位 2 处补丁；内存全量校验通过后原子更新单份备份并写盘，任一位点失配即中止且不写入磁盘。
 
 ---
 
@@ -23,15 +25,22 @@ python3 agy_context_unlock.py locate --binary /usr/bin/agy
 # 2. 原地修补 /usr/bin/agy（在同目录维护单份 /usr/bin/agy.agy-unlock-backup）
 sudo python3 ~/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place
 
-# 3. 校验修补结果（末行应为 [+] verified: 5/5 patched）
+# 3. 校验修补结果（末行应为 [+] verified: 2/2 patched）
 python3 agy_context_unlock.py verify --binary /usr/bin/agy
 ```
 
+> 只使用原生 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 的 OAuth 原生模型用户，1.6.0+ 下无需补丁即可解锁；仍建议执行 `patch` 以覆盖企业网关 / 自定义模型，并保留 ACP 兜底。
+
 ### 2. 启用高预算窗口
 
-- **交互式 CLI（`agy` / `agy -p`）**：在 `/model` 中按 `Tab` 切换 `Context` 档位（`256K` / `512K` / `900K`）并按 `Enter` 确认，配置会自动写入 `~/.gemini/antigravity-cli/settings.json` 并在后续启动生效。
-- **无头 ACP 模式（`agy acp`，如 Kettu）**：该模式不读取交互式 `settings.json`，需在用户运行环境中导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或整数 `900000`，`K` 须大写）；未设置时维持上游默认行为。
-- 交互式优先级、Kettu 环境重载与完整配置步骤见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#13-补丁生效后的窗口配置方式交互式与-acp-无头模式)。
+- **交互式 CLI（`agy` / `agy -p`）**：导出原生环境变量（优先级最高）：
+  ```bash
+  export AGY_CLI_AUTO_COMPACT_OVERRIDE=900K
+  ```
+  支持整数（`900000`）、`K`/`M` 简写（`900K`、`0.5M`）或百分比（`80%`，按模型窗口计算）。`/context` 会显示 `Auto-compact at 900.0k tokens (overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=900K)`，`/model` 会显示 `Context overridden by ...`。
+- **无头 ACP 模式（`agy acp`，如 Kettu）**：ACP 宿主进程不会继承交互式 Shell 的 `~/.zshrc`，需要在宿主 / Kettu 的用户环境中同样导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900K`（或写入 `~/.config/environment.d/*.conf` 后重载环境并新开会话）。
+- **`settings.json` 的 `contextWindow`**：`1.6.0+` 上游已不再读取该字段；请改用上述环境变量。旧版 `1.5.x` 的 `/model` 档位与 `settings.json` 用法见标签 [`v1.5.30`](https://github.com/MatrixC7/agy-context-unlock/tree/v1.5.30)。
+- 交互式与 ACP 的完整配置、Kettu 重载步骤与网关模型说明见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#13-窗口配置方式交互式与-acp-无头模式)。
 
 > [!WARNING]
 > **请勿运行普通用户可写路径上的修补副本**：`agy` 内置后台自动更新器可能覆盖同路径的可写二进制文件。建议原地修补 `root:root` 拥有的 `/usr/bin/agy`；若使用 `--out` 生成独立副本，请自行保护写权限或设置 `AGY_CLI_DISABLE_AUTO_UPDATE=1`。
@@ -60,9 +69,10 @@ sudo python3 ~/agy-context-unlock/agy_context_unlock.py restore --binary /usr/bi
 
 - **适用范围**：Linux x86-64 命令行版 `/usr/bin/agy`（不适用于桌面端 IDE），主脚本仅需 Python 3 标准库。
 - **`main` 与历史归档 Tag**：
-  - `main`：面向 `antigravity-cli` `1.5.19+` 的单一补丁形态（`settings-window` 兼容上游兜底 `je` 的 `rel8`/`rel32`，以及 Store 指针装载的 `disp8`/`disp32` 两种编码；已实测 `1.5.19`–`1.5.30`）；未来上游版本若改变符号或指令结构，脚本会直接报错退出且不写入磁盘（不预设尚未发布的未来版本均已实测通过）。
-  - `v1.5.29`：精简治理后的 `1.5.19`–`1.5.29` 归档版本（`2.5.0`，单一补丁形态，仅支持 `settings-window` 的 `disp8` 装载）。
-  - `v1.5.28`：精简治理前的归档版本，保留 `1.5.3`–`1.5.28` 多布局、静态构建表、`self-test`、`install` 启动器与 `default-clamp`，与当前 `main` 不等同。
+  - `main`：面向 `antigravity-cli` `1.6.0+` 的 2 补丁形态（`model-gate` + `acp-override`，已实测 `1.6.0`）；遇到旧版 `1.5.x` 布局（仍含 `store.(*Store).ContextWindowChoice`）会直接报错退出且不写入磁盘。未来上游版本若改变符号或指令结构，脚本同样报错退出且不写入磁盘。
+  - `v1.5.30`：1.5.x 最终归档版本（`2.6.0`，5 处补丁：`ui-selector` / `store-gate` / `settings-window` / `model-gate` / `acp-override`；覆盖 `settings.json contextWindow` 与 `/model` Context 档位；已实测 `1.5.19`–`1.5.30`）。
+  - `v1.5.29`：精简治理后的 `1.5.19`–`1.5.29` 归档版本（`2.5.0`，5 补丁，`settings-window` 仅支持 `disp8` 装载）。
+  - `v1.5.28`：精简治理前的归档版本，保留 `1.5.3`–`1.5.28` 多布局、静态构建表、`self-test`、`install` 与 `default-clamp`。
   - `v1.5.19`、`v1.5.18`、`v1.5.5`：更早阶段的历史归档标签。
 - 完整支持范围、历史标签对照与退出码见 [《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md#41-支持范围与版本归档策略)。
 - 引擎下游仍按 `min(设定值, MaxTokens - MaxOutputTokens)` 保护输出预留，各模型家族生效上界（历史实测样本）见 [《原理与使用指南》](docs/overview-and-guide.md#14-不同模型家族与思考强度的官方-maxoutputtokens-差异)。
@@ -73,9 +83,9 @@ sudo python3 ~/agy-context-unlock/agy_context_unlock.py restore --binary /usr/bi
 
 | 文档 | 内容概要 |
 |---|---|
-| **[《原理与使用指南》](docs/overview-and-guide.md)** | 本地压缩触发机制、三种 Token 口径、当前 `1.5.19+` 读取链路、ACP 兜底与历史双通道对比 |
+| **[《原理与使用指南》](docs/overview-and-guide.md)** | `1.6.0+` 原生环境变量覆盖链路、默认阈值与物理容量、ACP 行为、`1.5.x` 历史双通道对比与证据边界 |
 | **[《CLI 命令参考、安全机制与支持契约》](docs/cli-and-support-scope.md)** | 全部 5 个子命令选项、Kettu 完整配置、部署与还原、验证工具、退出码契约与故障排查 |
-| **[《二进制补丁与脚本实现详解》](docs/binary-patch-internals.md)** | ELF64 / Go `pclntab` 解析、统一补丁规格与 5 处核心补丁汇编及相对跳转计算 |
+| **[《二进制补丁与脚本实现详解》](docs/binary-patch-internals.md)** | ELF64 / Go `pclntab` 解析、2 处核心补丁汇编及相对跳转计算 |
 | **[《技术报告：Google OAuth 原生通道》](docs/mechanism-native-oauth.md)** | 历史取证报告（`1.5.1` 原始样本）：原生通道路径、TLS 抓包与逐轮实测数据 |
 | **[《技术报告：企业网关通道》](docs/mechanism-enterprise-gateway.md)** | 历史取证报告（`1.5.1` 原始样本）：`/v1beta` 网关自定义模型推导链路与对比实验 |
 

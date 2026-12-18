@@ -6,14 +6,14 @@ backend.(*ServerBackend).buildCascadeConfigInternal, and kills the process just
 before the config function returns -- BEFORE any generation request is sent
 (0 token cost).
 
-The five breakpoint offsets are derived symbolically from the acp-override and
+The breakpoint offsets are derived symbolically from the acp-override and
 model-gate sites inside buildCascadeConfigInternal, so the tool does not embed
 absolute build addresses and keeps working across minor agy releases
-(1.5.19+) even when stack-slot offsets shift.
+(1.6.0+) even when stack-slot offsets shift.
 
 Usage:
   python3 tools/gdb_verify.py --binary /usr/bin/agy
-  python3 tools/gdb_verify.py --binary /path/to/agy.patched
+  python3 tools/gdb_verify.py --binary /path/to/agy.patched --override 900K
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ def main() -> int:
     ap.add_argument("--binary", default="/usr/bin/agy", help="path to agy binary to test")
     ap.add_argument(
         "--models",
-        default="Gemini 4 Argon (High),Gemini 3.8 Flash (High)",
+        default="Gemini 4 Neon (XHigh),Gemini 4 Carbon (High)",
         help="comma-separated model names to test",
     )
     ap.add_argument("--proxy", default=os.environ.get("HTTPS_PROXY", "http://127.0.0.1:2080"))
@@ -115,7 +115,7 @@ def main() -> int:
         return 2
 
     # Locate the acp-override and model-gate sites symbolically so the
-    # breakpoints work across 1.5.19+ regardless of stack-slot shifts.
+    # breakpoints work across 1.6.0+ regardless of stack-slot shifts.
     try:
         u = unlock.Unlocker(binary)
         gate = next(p for p in unlock.PATCHES if p.key == "model-gate")

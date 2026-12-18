@@ -18,6 +18,6 @@ Type = Package
 Target = antigravity-cli
 
 [Action]
-Description = Patching /usr/bin/agy to unlock context window limit (settings.json & override)...
+Description = Patching /usr/bin/agy for context window override (gateway checkpoint gate & ACP fallback)...
 When = PostTransaction
 Exec = /usr/bin/python3 /path/to/agy-context-unlock/agy_context_unlock.py patch --binary /usr/bin/agy --in-place

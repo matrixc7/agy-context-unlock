@@ -1,59 +1,42 @@
 #!/usr/bin/env python3
-"""agy-context-unlock: unlock >256K context window in antigravity-cli (agy).
+"""agy-context-unlock: context-window override compatibility patches for agy.
 
-Verified mechanism (antigravity-cli 1.5.19+, Linux x86-64)
+Verified mechanism (antigravity-cli 1.6.0+, Linux x86-64)
 ----------------------------------------------------------
-1. Context auto-compaction (checkpointing) in ``agy`` is triggered **locally by
-   the CLI client** (``checkpoint.shouldCheckpoint`` /
-   ``checkpoint.MaybeCreateCheckpoint``), not enforced as a 256K hard cap by the
-   upstream model API on main generation requests.  When the local token budget
-   is reached, ``agy`` sends a separate continuation-summary request, records a
-   local ``type=23`` checkpoint step in SQLite, and replaces older history.
-2. In unpatched ``agy``, ``~/.gemini/antigravity-cli/settings.json``'s
-   ``"contextWindow": "900K"`` does not take effect on the default path, because
-   the fallback branch that reads it is gated behind an internal
-   ``types.FeatureFlagReader`` provider that is always nil in public builds.
-   The whitelist gate in front of it also only accepts ``"Gemini 4 Argon"``.
+antigravity-cli 1.6.0 moved the local auto-compaction threshold override to a
+native environment variable, ``AGY_CLI_AUTO_COMPACT_OVERRIDE``:
 
-Supported layout (``1.5.19+``; older builds use Git tags ``v1.5.5`` .. ``v1.5.28``)
------------------------------------------------------------------------------------
-``store.(*Store).AutoCompactWindow`` returns ``(window, source)`` (four words).
-The fallback branch loads the feature provider into ``%rsi`` from a stack slot
-and is followed by an upstream default (``512K`` for ``gemini_api_key``
-providers).  The patch returns early only when ``settings.json`` carries a
-preset and otherwise jumps back to that upstream branch using rel8 or rel32
-``je`` depending on distance.  All targets are located symbolically, never by
-hardcoded addresses.
+* Unset: the client still auto-compacts at the server-provided default (512K
+  tokens observed for Google OAuth models; the physical catalog window is 1M).
+* Set: accepts a token count (``900000``), a ``K``/``M`` shorthand (``900K``,
+  ``0.5M``) or a percentage (``80%``), applies to every model, and is resolved
+  per turn in ``agy acp`` as well.  ``/context`` and ``/model`` display the
+  active override.
+* The 1.5.x ``settings.json`` ``contextWindow`` field, the ``/model`` Context
+  selector and the one-model whitelist gate in ``AutoCompactWindow`` were
+  removed upstream.  The 1.5.x patch line is archived under Git tag ``v1.5.30``.
 
-What the five core binary patches do
-------------------------------------
-1. ``ui-selector`` (``model.SelectorModel.offersContextWindow``, 6 bytes):
-   Forces ``offersContextWindow()`` to return ``true`` so the Context selector
-   (256K / 512K / 900K) is visible in ``/model`` for every model.
-2. ``store-gate`` (``store.(*Store).AutoCompactWindow``, 5 bytes):
-   Replaces the whitelist-miss ``mov $-1, %rax`` with ``xor %rax, %rax`` + NOPs
-   so every native Gemini and enterprise-gateway (``<gateway>/<model>``) custom
-   model passes the gate.
-3. ``settings-window`` (``store.(*Store).AutoCompactWindow``):
-   Wires the post-env fallback branch to call
-   ``store.(*Store).ContextWindowChoice``, which reads and validates
-   ``settings.json``'s ``"contextWindow"`` (``"256K"`` / ``"512K"`` /
-   ``"900K"``), jumping back to the upstream default when unset, while
-   ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` retains highest priority when set.
-4. ``model-gate`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 1 byte):
+What the two remaining binary patches do
+----------------------------------------
+1. ``model-gate`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 1 byte):
    Changes the ``proto.Equal`` conditional jump (``jne`` -> ``jmp``) so any
    non-zero resolved context window is unconditionally written into
    ``CheckpointConfig.MaxTokenLimit`` (offset ``+0xc``, protobuf field 5).
-5. ``acp-override`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 19-22 bytes):
-   In headless ACP mode (``agy acp``, e.g. Kettu), ``store.Manager`` is never
-   created and ``ServerBackend.SetContextWindow`` is never called, so
-   ``ServerBackend.ContextWindow()`` always returns ``""``.  When that return
-   value is empty, this patch falls back to ``store.AutoCompactOverrideSpec()``
+   Native OAuth models already pass this gate when the env override is set;
+   enterprise-gateway/custom models (non-empty ``SelectedModelOverride``) need
+   the patch.
+2. ``acp-override`` (``backend.(*ServerBackend).buildCascadeConfigInternal``, 19-22 bytes):
+   In headless ACP mode (``agy acp``, e.g. Kettu), when
+   ``ServerBackend.ContextWindow()`` is empty, this patch falls back to
+   ``store.AutoCompactOverrideSpec()``
    (``strings.TrimSpace(os.Getenv("AGY_CLI_AUTO_COMPACT_OVERRIDE"))``) before
-   calling ``backend.ContextWindow.MaxTokenLimit()`` (accepting both ``"900K"``
-   and ``"900000"``).  Interactive TUI behavior is unchanged whenever
-   ``ServerBackend.ContextWindow()`` is non-empty, and when the env var is unset
-   it falls back cleanly to the original empty/default path.
+   calling ``backend.ContextWindow.MaxTokenLimit()`` (accepting ``"900K"``,
+   ``"900000"``, ``"0.5M"`` and percentages).  Interactive behavior is unchanged
+   whenever ``ServerBackend.ContextWindow()`` is non-empty, and when the env var
+   is unset it falls back cleanly to the original empty/default path.
+
+``main`` targets the 1.6.0+ layout; the legacy 1.5.x layout (which still
+contains ``store.(*Store).ContextWindowChoice``) is rejected with a clear error.
 """
 
 from __future__ import annotations
@@ -70,7 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-PROJECT_VERSION = "2.6.0"
+PROJECT_VERSION = "2.7.0"
 
 SHF_EXECINSTR = 0x4
 PF_X = 0x1
@@ -374,34 +357,6 @@ class Patch:
     inspect: PatchInspector
 
 
-def wildcard_pattern(spec: str) -> Tuple[Optional[int], ...]:
-    """``"48 8b 54 24 ??"`` -> (0x48, 0x8b, 0x54, 0x24, None); None matches any byte."""
-    return tuple(None if tok == "??" else int(tok, 16) for tok in spec.split())
-
-
-def match_pattern(blob: bytes, pattern: Tuple[Optional[int], ...], start: int = 0) -> List[int]:
-    """Return every offset in ``blob`` where ``pattern`` matches."""
-    n = len(pattern)
-    hits: List[int] = []
-    for i in range(start, len(blob) - n + 1):
-        for j, want in enumerate(pattern):
-            if want is not None and blob[i + j] != want:
-                break
-        else:
-            hits.append(i)
-    return hits
-
-
-# 1.5.19+ fallback branch in store.(*Store).AutoCompactWindow:
-#   mov disp(%rsp),%rdx ; mov 0x58(%rdx),%rsi ; test %rsi,%rsi ; je <gapikey default>
-# The Store stack slot needs disp8 (0x78) on 1.5.19..1.5.29 and disp32 (0x80)
-# from 1.5.30; otherwise the instruction shape is identical.
-SETTINGS_WINDOW_PATTERNS: Tuple[Tuple[Tuple[Optional[int], ...], int], ...] = (
-    (wildcard_pattern("48 8b 54 24 ?? 48 8b 72 ??"), 5),                 # disp8
-    (wildcard_pattern("48 8b 94 24 ?? ?? ?? ?? 48 8b 72 ??"), 8),        # disp32
-)
-
-
 @dataclass
 class PatchResult:
     patch: Patch
@@ -419,6 +374,15 @@ class Unlocker:
         self.sha256 = hashlib.sha256(self.data).hexdigest()
         self.elf = ELFFile(bytes(self.data))
         self.symbols = GoSymbols(self.elf)
+        try:
+            self.symbols.find("store.(*Store).ContextWindowChoice")
+        except BinaryError:
+            pass
+        else:
+            raise BinaryError(
+                "legacy 1.5.x layout (ContextWindowChoice present); "
+                "main targets antigravity-cli 1.6.0+; use tag v1.5.30 for 1.5.x"
+            )
         self.text_sec = self.elf.section(".text")
         if self.text_sec is None:
             raise BinaryError(".text section not found")
@@ -463,43 +427,6 @@ class Unlocker:
         if len(hits) != 1:
             raise BinaryError(f"{label}: expected 1 call to {target_sym} in {short_symbol(fn.name)}, found {len(hits)}")
         return hits[0]
-
-    @staticmethod
-    def _inspect_fixed(p: Patch, fn: GoFunc, start: int, blob: bytes, old: bytes, new: bytes) -> InspectResult:
-        if new in blob:
-            idx = blob.find(new)
-            return "patched", start + idx, fn.va + idx, new
-        hits = []
-        pos = 0
-        while True:
-            i = blob.find(old, pos)
-            if i < 0:
-                break
-            hits.append(i)
-            pos = i + 1
-        if not hits:
-            raise BinaryError(f"{p.key}: expected bytes not found in {p.symbol}")
-        if len(hits) != 1:
-            raise BinaryError(
-                f"{p.key}: expected exactly one match of {old.hex()} in {p.symbol}, found {len(hits)}"
-            )
-        i = hits[0]
-        return "clean", start + i, fn.va + i, new
-
-    def _inspect_ui_selector(self, p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
-        return self._inspect_fixed(
-            p, fn, start, blob,
-            bytes.fromhex("49 89 e4 49 81 ec"),
-            bytes.fromhex("b8 01 00 00 00 c3"),
-        )
-
-    def _inspect_store_gate(self, p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
-        # ``mov $-1,%rax; test %rax,%rax; jl <empty>`` -> ``xor %rax,%rax; nop*4; ...``
-        return self._inspect_fixed(
-            p, fn, start, blob,
-            bytes.fromhex("48 c7 c0 ff ff ff ff 48 85 c0 7c"),
-            bytes.fromhex("48 31 c0 90 90 90 90 48 85 c0 7c"),
-        )
 
     def _inspect_model_gate(self, _p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
         """Locate `call proto.Equal; test %al,%al; (jne|jmp) <exit_stub>` symbolically."""
@@ -572,135 +499,6 @@ class Unlocker:
             raise BinaryError("acp-override: slot not followed by mov %eax, disp(%rsp)")
         return "clean", start + site_idx, site_va, core + b"\x90" * (slot_len - len(core))
 
-    # -- store.(*Store) context-window helpers -----------------------------
-    @staticmethod
-    def _parse_jcc(blob: bytes, idx: int) -> Optional[Tuple[int, int]]:
-        """Parse `je rel8` (74 cb) or `je rel32` (0f 84 cd) at blob[idx:].
-
-        Returns ``(instruction_length, absolute_target_offset)``.
-        """
-        if idx + 2 <= len(blob) and blob[idx] == 0x74:
-            return 2, idx + 2 + struct.unpack_from("<b", blob, idx + 1)[0]
-        if idx + 6 <= len(blob) and blob[idx:idx + 2] == b"\x0f\x84":
-            return 6, idx + 6 + struct.unpack_from("<i", blob, idx + 2)[0]
-        return None
-
-    @staticmethod
-    def _encode_jcc_near(rel_to_start: int) -> bytes:
-        """Encode ``je`` reaching ``rel_to_start`` bytes past the jump opcode.
-
-        Picks the shortest encoding: rel8 (``74``) when the displacement fits,
-        otherwise rel32 (``0f 84``).
-        """
-        rel8 = rel_to_start - 2
-        if -128 <= rel8 <= 127:
-            return b"\x74" + struct.pack("<b", rel8)
-        rel32 = rel_to_start - 6
-        if -(1 << 31) <= rel32 < (1 << 31):
-            return b"\x0f\x84" + struct.pack("<i", rel32)
-        raise BinaryError(f"settings-window: jump target out of rel32 range ({rel_to_start})")
-
-    @staticmethod
-    def _parse_test_then_jcc(blob: bytes, idx: int) -> Optional[Tuple[int, int]]:
-        """Parse `test %r64,%r64; je ...`, returning ``(jcc_end, target)``.
-
-        ``jcc_end`` is the offset just past the jump; ``target`` is absolute.
-        """
-        if idx + 4 > len(blob) or blob[idx:idx + 2] != b"\x48\x85":
-            return None
-        if (blob[idx + 2] & 0xC0) != 0xC0:  # require register-direct test
-            return None
-        parsed = Unlocker._parse_jcc(blob, idx + 3)
-        if parsed is None:
-            return None
-        jcc_len, target = parsed
-        return idx + 3 + jcc_len, target
-
-    def _find_settings_window_patched(self, fn: GoFunc, blob: bytes) -> Optional[Tuple[int, int]]:
-        """Locate an already-applied 1.5.19+ ``settings-window`` patch site."""
-        try:
-            choice_va = self.symbols.find("store.(*Store).ContextWindowChoice").va
-        except BinaryError:
-            return None
-        suffix = bytes.fromhex("31 c9 31 ff c9 c3")
-        hits: List[Tuple[int, int]] = []
-        for i in range(0, max(0, len(blob) - 20)):
-            if blob[i:i + 4] == b"\x48\x8b\x44\x24":  # mov disp8(%rsp),%rax
-                mov_len = 5
-            elif blob[i:i + 4] == b"\x48\x8b\x84\x24":  # mov disp32(%rsp),%rax
-                mov_len = 8
-            else:
-                continue
-            call_idx = i + mov_len
-            if call_idx + 5 > len(blob) or blob[call_idx] != 0xE8:
-                continue
-            rel = struct.unpack_from("<i", blob, call_idx + 1)[0]
-            if fn.va + call_idx + 5 + rel != choice_va:
-                continue
-            parsed = self._parse_test_then_jcc(blob, call_idx + 5)
-            if parsed is not None:
-                jcc_end, _target = parsed
-                if blob[jcc_end:jcc_end + len(suffix)] == suffix:
-                    hits.append((i, jcc_end + len(suffix) - i))
-        if len(hits) > 1:
-            raise BinaryError(f"settings-window: multiple patched sites found in {short_symbol(fn.name)}")
-        return hits[0] if hits else None
-
-    def _inspect_settings_window(self, _p: Patch, fn: GoFunc, start: int, blob: bytes) -> InspectResult:
-        patched = self._find_settings_window_patched(fn, blob)
-        if patched is not None:
-            idx, size = patched
-            return "patched", start + idx, fn.va + idx, bytes(blob[idx:idx + size])
-
-        matches: List[Tuple[Tuple[Optional[int], ...], int, int]] = []
-        for pattern, mov_len in SETTINGS_WINDOW_PATTERNS:
-            for i in match_pattern(blob, pattern):
-                matches.append((pattern, mov_len, i))
-        if not matches:
-            raise BinaryError(
-                f"settings-window: expected bytes not found in {short_symbol(fn.name)}"
-            )
-        if len(matches) > 1:
-            where = ", ".join(f"+0x{i:x}" for _p, _m, i in matches)
-            raise BinaryError(f"settings-window: ambiguous fallback branch in {short_symbol(fn.name)}: {where}")
-        pattern, mov_len, i = matches[0]
-
-        choice_fn = self.symbols.find("store.(*Store).ContextWindowChoice")
-        site_va = fn.va + i
-        mov = bytearray(blob[i:i + mov_len])
-        mov[2] &= 0xC7  # clear the ModRM.reg field -> %rax (first return register)
-        if mov[3] != 0x24:
-            raise BinaryError(f"settings-window: unexpected addressing mode in {short_symbol(fn.name)} ({bytes(mov).hex()})")
-        rel = choice_fn.va - (site_va + mov_len + 5)
-        if not (-1 << 31 <= rel < 1 << 31):
-            raise BinaryError(f"settings-window: ContextWindowChoice out of rel32 range ({rel:#x})")
-        new_bytes = bytes(mov) + b"\xe8" + struct.pack("<i", rel)
-
-        # Keep the upstream default (512K for gemini_api_key providers): if
-        # settings.json has no preset, jump to the branch the original `je`
-        # skipped to (rel8 or rel32 depending on distance).
-        parsed = self._parse_test_then_jcc(blob, i + len(pattern))
-        if parsed is None:
-            raise BinaryError(
-                f"settings-window: expected `test %r,%r; je` after the fallback branch "
-                f"in {short_symbol(fn.name)}"
-            )
-        _jcc_end, target_idx = parsed
-
-        new_bytes += bytes.fromhex("48 85 db")  # test %rbx,%rbx (settings preset?)
-        je_off = len(new_bytes)
-        # target_idx and i are blob offsets (not VAs).
-        new_bytes += self._encode_jcc_near(target_idx - (i + je_off))
-        new_bytes += bytes.fromhex("31 c9 31 ff c9 c3")
-        if i < target_idx < i + len(new_bytes):
-            raise BinaryError(
-                f"settings-window: replacement would overwrite the upstream fallback "
-                f"in {short_symbol(fn.name)}"
-            )
-        if i + len(new_bytes) > len(blob):
-            raise BinaryError(f"settings-window: replacement exceeds function bounds in {short_symbol(fn.name)}")
-        return "clean", start + i, site_va, new_bytes
-
     # -- helpers -----------------------------------------------------------
     def func_bytes(self, fn: GoFunc) -> Tuple[int, int]:
         start = self.elf.va_to_off(fn.va)
@@ -738,27 +536,9 @@ class Unlocker:
 
 PATCHES: List[Patch] = [
     Patch(
-        key="ui-selector",
-        symbol="model.SelectorModel.offersContextWindow",
-        description="Context chip: offersContextWindow() -> true",
-        inspect=Unlocker._inspect_ui_selector,
-    ),
-    Patch(
-        key="store-gate",
-        symbol="store.(*Store).AutoCompactWindow",
-        description="Context override: bypass the one-model whitelist gate",
-        inspect=Unlocker._inspect_store_gate,
-    ),
-    Patch(
-        key="settings-window",
-        symbol="store.(*Store).AutoCompactWindow",
-        description="Context override: fall back to settings.json contextWindow (ContextWindowChoice)",
-        inspect=Unlocker._inspect_settings_window,
-    ),
-    Patch(
         key="model-gate",
         symbol="backend.(*ServerBackend).buildCascadeConfigInternal",
-        description="Checkpoint override: drop the selected-model equality gate",
+        description="Checkpoint gate: write resolved context window for gateway/custom models",
         inspect=Unlocker._inspect_model_gate,
     ),
     Patch(
@@ -963,7 +743,7 @@ Type = Package
 Target = {package}
 
 [Action]
-Description = Patching /usr/bin/agy to unlock context window limit (settings.json & override)...
+Description = Patching /usr/bin/agy for context window override (gateway checkpoint gate & ACP fallback)...
 When = PostTransaction
 Exec = /usr/bin/python3 {script_path} patch --binary {binary_path} --in-place
 """
@@ -989,7 +769,7 @@ def cmd_pacman_hook(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="agy-context-unlock",
-        description="Unlock >256K context window in antigravity-cli (agy 1.5.19+ Linux x86-64).",
+        description="Context-window override compatibility patches for antigravity-cli (agy 1.6.0+ Linux x86-64).",
     )
     ap.add_argument("--version", action="version", version=f"%(prog)s {PROJECT_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)

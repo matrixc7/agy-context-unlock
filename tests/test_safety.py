@@ -160,7 +160,7 @@ class TestOutputVerdicts(unittest.TestCase):
         r = self._run("verify", "--binary", str(CLEAN_ANY_BIN))
         self.assertEqual(r.returncode, 1)
         self.assertIn("clean", r.stdout)
-        self.assertEqual(self._last(r.stdout), "[=] not patched: 0/5 present (run patch)")
+        self.assertEqual(self._last(r.stdout), "[=] not patched: 0/2 present (run patch)")
 
     def test_dry_run_ends_with_verdict(self):
         r = self._run("patch", "--binary", str(CLEAN_ANY_BIN), "--dry-run")
@@ -176,15 +176,15 @@ class TestOutputVerdicts(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr)
             first = self._last(r1.stdout)
             self.assertTrue(first.startswith(f"[+] patched {target} "), first)
-            self.assertRegex(first, r"\(5 applied, \d+ bytes\)$")
+            self.assertRegex(first, r"\(2 applied, \d+ bytes\)$")
 
             r2 = self._run("verify", "--binary", str(target))
             self.assertEqual(r2.returncode, 0)
-            self.assertEqual(self._last(r2.stdout), "[+] verified: 5/5 patched")
+            self.assertEqual(self._last(r2.stdout), "[+] verified: 2/2 patched")
 
             r3 = self._run("patch", "--binary", str(target), "--in-place")
             self.assertEqual(r3.returncode, 0)
-            self.assertEqual(self._last(r3.stdout), f"[=] unchanged {target} (5 already present, nothing written)")
+            self.assertEqual(self._last(r3.stdout), f"[=] unchanged {target} (2 already present, nothing written)")
 
     def test_partial_state_reports_partial(self):
         with tempfile.TemporaryDirectory() as td:
@@ -192,14 +192,15 @@ class TestOutputVerdicts(unittest.TestCase):
             _flip_model_gate(target)
             r2 = self._run("verify", "--binary", str(target))
             self.assertEqual(r2.returncode, 1)
-            self.assertEqual(self._last(r2.stdout), "[!] partial: 1/5 patched (restore, then re-patch)")
+            self.assertEqual(self._last(r2.stdout), "[!] partial: 1/2 patched (restore, then re-patch)")
 
     def test_failure_ends_with_zero_write_guarantee(self):
         with tempfile.TemporaryDirectory() as td:
             target = self._copy(td)
-            # Corrupt the settings-window signature so the patch aborts in memory.
+            # Corrupt the acp-override signature so the second patch aborts in memory
+            # after model-gate was already applied in memory.
             u = unlock.Unlocker(target)
-            patch = next(p for p in unlock.PATCHES if p.key == "settings-window")
+            patch = next(p for p in unlock.PATCHES if p.key == "acp-override")
             _state, off, _va, _new = u.inspect_patch(patch)
             raw = bytearray(target.read_bytes())
             raw[off] ^= 0xFF
@@ -209,8 +210,8 @@ class TestOutputVerdicts(unittest.TestCase):
             r = self._run("patch", "--binary", str(target), "--in-place")
             self.assertEqual(r.returncode, 3)
             self.assertEqual(self._last(r.stderr), f"[-] patch failed {target}; binary not modified")
-            self.assertIn("expected bytes not found", r.stderr)
-            self.assertNotIn("settings-window: settings-window:", r.stderr)
+            self.assertIn("expected call MaxTokenLimit", r.stderr)
+            self.assertNotIn("acp-override: acp-override:", r.stderr)
             self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), before)
 
 
@@ -221,14 +222,14 @@ class TestAcpOverrideAndIncrementalBackup(unittest.TestCase):
         u1 = unlock.Unlocker(CLEAN_ANY_BIN)
         # Apply acp-override BEFORE model-gate
         by_key = {p.key: p for p in unlock.PATCHES}
-        for key in ("acp-override", "model-gate", "ui-selector", "store-gate", "settings-window"):
+        for key in ("acp-override", "model-gate"):
             r = u1.apply(by_key[key])
             self.assertIn(r.status, ("applied", "already"))
         self.assertTrue(u1.is_patched())
 
         # Apply in reverse order (model-gate BEFORE acp-override) -> exact same bytes
         u2 = unlock.Unlocker(CLEAN_ANY_BIN)
-        for key in ("ui-selector", "store-gate", "settings-window", "model-gate", "acp-override"):
+        for key in ("model-gate", "acp-override"):
             u2.apply(by_key[key])
         self.assertEqual(bytes(u1.data), bytes(u2.data))
 
